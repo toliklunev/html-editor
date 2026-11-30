@@ -1,158 +1,175 @@
-# html-editor — мини-редактор лендингов
+# html-editor — a tiny landing page editor
 
-Один PHP-файл, который превращает любую статическую HTML-страницу в редактируемую:
-текст, картинки и ссылки правятся прямо на странице, каждое сохранение создаёт
-версию с возможностью отката. Без базы данных, зависимостей и пользователей —
-только один пароль.
+**English** | [Русский](README.ru.md)
 
-## Возможности
+A single PHP file that turns any static HTML page into an editable one: text,
+images and links are edited right on the page, and every save creates a version
+you can roll back to. No database, no dependencies, no user accounts — just one
+password.
 
-- **Правка прямо на странице**: текст, картинки, ссылки. Есть панель форматирования
-  (жирный, курсив, списки, ссылки, отмена/повтор) и сохранение по `Ctrl+S`.
-- **Подходит для любой страницы.** Редактируются блоки, размеченные атрибутом
-  `editable`, а на странице без разметки работает свободный режим: редактор сам
-  находит текстовые блоки и картинки.
-- **Режим разметки**: набор редактируемых блоков закрепляется кликами по странице.
-- **Редактор исходного кода**: HTML-файл целиком правится прямо из админки.
-- **Версии**: снимок на каждое сохранение, просмотр, откат и построчный diff
-  между любыми двумя версиями.
-- **Точечные сохранения**: меняются только отредактированные фрагменты, остальная
-  разметка файла остаётся байт-в-байт.
-- **Поддиректории**: редактируются все HTML-файлы сайта, а не только корневые.
+> The editor's interface is currently in Russian. Button names below are given
+> in English with the original Russian label in parentheses.
 
-## Быстрый старт
+## Features
 
-Попробовать локально (нужен PHP 8.1+ или Docker):
+- **Edit right on the page**: text, images, links. A formatting toolbar
+  (bold, italic, lists, links, undo/redo) and saving with `Ctrl+S`.
+- **Works with any page.** Blocks marked with the `editable` attribute are
+  editable, and on a page without markup the free mode finds text blocks and
+  images by itself.
+- **Markup mode**: pin down the set of editable blocks by clicking on the page.
+- **Source editor**: edit the whole HTML file right from the admin panel.
+- **Versions**: a snapshot on every save, preview, rollback and a line-by-line
+  diff between any two versions.
+- **Surgical saves**: only the edited fragments change, the rest of the file
+  stays byte-for-byte identical.
+- **Subdirectories**: every HTML file of the site is editable, not just the
+  ones in the root.
+
+## Quick start
+
+Try it locally (requires PHP 8.1+ or Docker):
 
 ```bash
 git clone https://github.com/toliklunev/html-editor.git
 cd html-editor
 
 php -S localhost:8080
-# или без локального PHP:
+# or without a local PHP:
 docker run --rm -it -v "$PWD":/app -w /app -u "$(id -u):$(id -g)" -p 8080:8080 \
   php:8.3-cli php -S 0.0.0.0:8080
 ```
 
-Откройте <http://localhost:8080/editor.php>, задайте пароль и попробуйте
-демо-страницы: `index.html` размечена атрибутами `editable`, `plain.html` —
-обычная страница без разметки.
+Open <http://localhost:8080/editor.php>, set a password and try the demo pages:
+`index.html` is marked up with `editable` attributes, `plain.html` is a plain
+page without any markup.
 
-## Установка на сайт
+## Installing on a site
 
-1. Положите `editor.php` в корень сайта, рядом с `index.html`.
-2. По желанию отметьте редактируемые элементы атрибутом `editable`:
+1. Put `editor.php` in the site root, next to `index.html`.
+2. Optionally mark editable elements with the `editable` attribute:
 
    ```html
-   <h1 editable>Заголовок</h1>
-   <p editable>Абзац текста, можно с <strong>разметкой</strong> внутри.</p>
-   <img editable src="photo.jpg" alt="…">          <!-- клик заменяет картинку -->
-   <a class="cta" href="#order" editable>Кнопка</a> <!-- текст + адрес ссылки -->
+   <h1 editable>Heading</h1>
+   <p editable>A paragraph, may contain <strong>markup</strong> inside.</p>
+   <img editable src="photo.jpg" alt="…">          <!-- click to replace the image -->
+   <a class="cta" href="#order" editable>Button</a> <!-- text + link address -->
    ```
 
-   Без разметки тоже можно: такую страницу редактор откроет в свободном режиме,
-   а закрепить набор блоков поможет кнопка **«Разметить»** в админке.
+   Markup is not required: the editor opens such a page in free mode, and the
+   **Mark up** (*«Разметить»*) button in the admin panel helps pin down the set
+   of blocks.
 
-3. Откройте `https://ваш-сайт/editor.php` — при первом запуске редактор попросит
-   задать пароль (хранится как хеш в `lp-data/config.json`).
+3. Open `https://your-site/editor.php` — on the first run the editor asks you to
+   set a password (stored as a hash in `lp-data/config.json`).
 
-Требования: PHP 8.1+ (проверено на 8.3), права на запись в директорию сайта.
-Посетители ничего не замечают: атрибут `editable` браузеры игнорируют,
-страница остаётся обычной статикой без PHP.
+Requirements: PHP 8.1+ (tested on 8.3), write access to the site directory.
+Visitors notice nothing: browsers ignore the `editable` attribute, and the page
+remains plain static HTML served without PHP.
 
-## Как пользоваться
+## Usage
 
-- **Панель** (`editor.php`): список HTML-файлов в директории и поддиректориях,
-  их версии, смена пароля.
-- **Редактировать** открывает страницу в режиме правки: редактируемые блоки
-  подсвечены пунктиром, текст правится по клику, картинка заменяется кликом по ней
-  (загруженные файлы попадают в `uploads/`). На панели — форматирование:
-  жирный, курсив, подчёркнутый, зачёркнутый, списки, ссылки (создать, изменить,
-  убрать — `Ctrl+K`), очистка форматирования, отмена/повтор. Сохранение —
-  кнопкой или `Ctrl+S` (работает и в русской раскладке).
+- **Dashboard** (`editor.php`): HTML files in the directory and its
+  subdirectories, their versions, password change.
+- **Edit** (*«Редактировать»*) opens the page in editing mode: editable blocks
+  are outlined with a dashed line, text is edited on click, an image is replaced
+  by clicking on it (uploads go to `uploads/`). The toolbar provides bold,
+  italic, underline, strikethrough, lists, links (create, change, remove —
+  `Ctrl+K`), clear formatting, undo/redo. Save with the button or `Ctrl+S`
+  (works with the Russian keyboard layout too).
 
-  Страница **без разметки** открывается в **свободном режиме**: редактор сам
-  находит текстовые блоки и картинки и делает их редактируемыми — ничего
-  настраивать и записывать в файл не нужно. Для размеченной страницы свободный
-  режим доступен по ссылке «Все блоки» на панели редактора (или `&all=1` в URL) —
-  удобно, когда нужно поправить блок, не отмеченный атрибутом.
-- **Разметить** подходит для любых страниц, в том числе заранее не подготовленных:
-  редактор эвристикой предлагает текстовые блоки и картинки (они подсвечиваются),
-  кликами по странице вы добавляете или убираете блоки из выбора, а «Сохранить
-  разметку» записывает атрибуты `editable` прямо в HTML-файл (с версией-снапшотом,
-  так что разметку легко откатить). Повторный вход в режим позволяет изменить
-  разметку — снятые блоки теряют атрибут.
-- **Код** открывает редактор исходного HTML прямо в админке: полная правка файла,
-  `Ctrl+S`, защита от конфликтов и та же система версий. Подходит и для ручной
-  расстановки `editable` там, где эвристика не справилась.
-- **Версии**: при каждом сохранении (включая разметку и правку кода) предыдущее
-  состояние файла складывается в `lp-data/versions/<файл>/` (хранится до 50 версий).
-  Любую версию можно посмотреть и восстановить; перед откатом текущее состояние
-  тоже сохраняется в версию.
-- **Сравнение версий**: в списке версий отметьте две точки («было» / «стало»,
-  текущий файл тоже участвует) и нажмите «Сравнить». Откроется построчный diff
-  с номерами строк: удалённое — красным, добавленное — зелёным, одинаковые куски
-  свёрнуты. Клик по дате версии сразу сравнивает её с текущим файлом.
+  A page **without markup** opens in **free mode**: the editor finds text blocks
+  and images itself and makes them editable — nothing needs to be set up or
+  written to the file. For a marked-up page, free mode is available via the
+  **All blocks** (*«Все блоки»*) link on the editor toolbar (or `&all=1` in the
+  URL) — handy when you need to fix a block that has no attribute.
+- **Mark up** (*«Разметить»*) works with any page, including pages that were
+  never prepared for editing: the editor heuristically suggests text blocks and
+  images (they get highlighted), you add or remove blocks by clicking on the
+  page, and **Save markup** (*«Сохранить разметку»*) writes the `editable`
+  attributes into the HTML file (with a version snapshot, so the markup is easy
+  to roll back). Entering the mode again lets you change the markup — deselected
+  blocks lose the attribute.
+- **Code** (*«Код»*) opens the HTML source editor right in the admin panel: full
+  file editing, `Ctrl+S`, conflict protection and the same versioning. Also
+  handy for placing `editable` by hand where the heuristic falls short.
+- **Versions** (*«Версии»*): on every save (including markup and source edits)
+  the previous state of the file goes to `lp-data/versions/<file>/` (up to 50
+  versions are kept). Any version can be previewed and restored; before a
+  rollback the current state is saved as a version too.
+- **Version comparison**: in the version list pick two points in the "before" /
+  "after" (*«было» / «стало»*) columns, the current file included, and press
+  **Compare** (*«Сравнить: было → стало»*).
+  A line-by-line diff opens with line numbers: removed lines in red, added in
+  green, unchanged stretches collapsed. Clicking a version's date compares it
+  with the current file right away.
 
-## Как это работает
+## How it works
 
-При сохранении браузер отправляет только содержимое редактируемых блоков
-(и атрибуты `src`/`href`), а PHP точечно заменяет эти фрагменты в исходном файле.
-Остальная разметка — комментарии, скрипты, форматирование — остаётся нетронутой
-байт-в-байт. В размеченной странице блоки находятся по атрибуту `editable`,
-в свободном режиме — по паре «имя тега + порядковый номер в документе»
-(номера фиксируются при загрузке и пересчитываются после каждого сохранения).
-Если файл на диске изменился, пока был открыт редактор, сохранение блокируется,
-чтобы не затереть чужие правки.
+On save the browser sends only the contents of editable blocks (plus the
+`src`/`href` attributes), and PHP replaces exactly those fragments in the source
+file. The rest of the markup — comments, scripts, formatting — stays untouched
+byte-for-byte. On a marked-up page blocks are located by the `editable`
+attribute; in free mode, by a "tag name + ordinal number in the document" pair
+(the numbers are captured on load and recalculated after every save). If the
+file on disk changed while the editor was open, saving is blocked so that
+someone else's edits are not overwritten.
 
-## Ограничения
+## Limitations
 
-- `editable`-элементы должны иметь **явный закрывающий тег** (`<p>…</p>`, не `<p>…`).
-- Не вешайте `editable` на элементы, которые создаёт или переписывает JavaScript
-  страницы, — сохранится то, что видно в момент нажатия «Сохранить».
-- Редактируются файлы `*.html` / `*.htm` в директории `editor.php` и её
-  поддиректориях (до 8 уровней; скрытые каталоги вроде `.git` и служебные
-  `lp-data`/`uploads` не сканируются). Страница из поддиректории отдаётся
-  в редактор с тегом `<base>`, чтобы её относительные пути к картинкам
-  и стилям работали; в сохраняемый файл этот тег не попадает.
-- Содержимое `<script>`, `<style>` и HTML-комментариев парсер корректно пропускает,
-  но экзотика вроде строки `"</div>"` внутри атрибута тега может его запутать.
-- Разметка и свободный режим сопоставляют блоки по порядковому номеру тега
-  в документе, поэтому на страницах, где JavaScript добавляет элементы при
-  загрузке, адресация может промахнуться — результат сразу виден, а
-  версия-снапшот позволяет откатить. Для таких страниц надёжнее закрепить
-  разметку атрибутами («Разметить») или расставить их в редакторе кода.
+- `editable` elements must have an **explicit closing tag** (`<p>…</p>`, not `<p>…`).
+- Don't put `editable` on elements created or rewritten by the page's
+  JavaScript — whatever is visible at the moment of saving is what gets saved.
+- `*.html` / `*.htm` files are edited in the `editor.php` directory and its
+  subdirectories (up to 8 levels deep; hidden directories such as `.git` and the
+  service `lp-data`/`uploads` directories are skipped). A page from a
+  subdirectory is served to the editor with a `<base>` tag so that its relative
+  paths to images and styles keep working; the tag never ends up in the saved file.
+- The parser correctly skips the contents of `<script>`, `<style>` and HTML
+  comments, but exotic cases like a `"</div>"` string inside a tag attribute
+  may confuse it.
+- Markup mode and free mode match blocks by the tag's ordinal number in the
+  document, so on pages where JavaScript adds elements on load the addressing
+  may miss — the result is visible immediately, and a version snapshot lets you
+  roll back. For such pages it's more reliable to pin down the markup with
+  attributes (Mark up) or place them in the source editor.
 
-## Безопасность
+## Security
 
-- Вход по паролю, хеш — `password_hash()`; после 5 неудачных попыток вход
-  блокируется на минуту. Сессия с `HttpOnly` и `SameSite=Lax`, все изменяющие
-  запросы защищены CSRF-токеном.
-- Загрузка изображений: проверка реального MIME-типа (JPEG/PNG/GIF/WebP/AVIF),
-  лимит 10 МБ, случайные имена файлов. SVG намеренно запрещён (риск XSS).
-- Пути файлов проверяются: запрещены `..`, абсолютные пути, скрытые каталоги,
-  служебная `lp-data` и симлинки за пределы директории сайта.
-- Директория `lp-data/` закрыта от прямого доступа через `.htaccess` (Apache).
-  **Для nginx добавьте в конфиг сервера:**
+- Password login, hashed with `password_hash()`; after 5 failed attempts login
+  is locked for a minute. The session cookie is `HttpOnly` and `SameSite=Lax`,
+  every state-changing request is protected by a CSRF token.
+- Image uploads: real MIME type check (JPEG/PNG/GIF/WebP/AVIF), 10 MB limit,
+  random file names. SVG is deliberately not allowed (XSS risk).
+- File paths are validated: `..`, absolute paths, hidden directories, the
+  service `lp-data` directory and symlinks pointing outside the site directory
+  are rejected.
+- The `lp-data/` directory is closed to direct access via `.htaccess` (Apache).
+  **For nginx, add to the server config:**
 
   ```nginx
   location ~ ^/lp-data/ { deny all; }
   ```
 
-- Работайте по HTTPS: пароль и cookie сессии передаются в открытом виде по HTTP.
-- Забыли пароль — удалите `lp-data/config.json` и задайте новый при следующем входе.
+- Use HTTPS: over plain HTTP the password and session cookie travel unencrypted.
+- Forgot the password? Delete `lp-data/config.json` and set a new one on the
+  next login.
 
-## Структура
+## Layout
 
 ```
-сайт/
-├── index.html        # страницы сайта — с атрибутами editable или без
-├── promo/…           # поддиректории тоже редактируются
-├── editor.php        # весь редактор — единственный файл, который нужно положить
-├── uploads/          # загруженные картинки (создаётся автоматически)
-└── lp-data/          # служебное (создаётся автоматически, закрыть от веба!)
-    ├── config.json   # хеш пароля
-    └── versions/     # версии по файлам
+site/
+├── index.html        # site pages — with editable attributes or without
+├── promo/…           # subdirectories are editable too
+├── editor.php        # the whole editor — the only file you need to add
+├── uploads/          # uploaded images (created automatically)
+└── lp-data/          # service data (created automatically, block web access!)
+    ├── config.json   # password hash
+    └── versions/     # versions per file
 ```
 
-В репозитории также лежат демо-страницы `index.html` и `plain.html`.
+The repository also contains the demo pages `index.html` and `plain.html`.
+
+## License
+
+[MIT](LICENSE) © 2026 Anatoly Lunev
