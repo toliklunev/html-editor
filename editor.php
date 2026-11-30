@@ -533,6 +533,100 @@ function apply_marks(string $src, array $marks): array
     return ['ok' => true, 'html' => $out];
 }
 
+/*
+ * Свободный режим: правки адресуются не атрибутом editable, а парой
+ * (имя тега, порядковый номер среди тегов этого имени) — как в разметке.
+ * Файл при этом не содержит и не получает никаких атрибутов.
+ * Сначала находим все блоки в исходных координатах, затем применяем
+ * замены с конца файла, чтобы позиции не сдвигались.
+ */
+function patch_by_ordinal(string $src, array $edits): array
+{
+    $void = array_flip(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+                        'link', 'meta', 'param', 'source', 'track', 'wbr']);
+    $want = [];
+    foreach ($edits as $i => $e) {
+        $want[$e['tag'] . ':' . $e['n']] = $i;
+    }
+
+    $tagRe = '/<([a-zA-Z][a-zA-Z0-9-]*)((?:"[^"]*"|\'[^\']*\'|[^>"\'])*)>/';
+    $offset = 0;
+    $seen = [];
+    $found = []; // key => [начало тега, конец тега, начало закрывающего, конец закрывающего]
+
+    while (preg_match($tagRe, $src, $m, PREG_OFFSET_CAPTURE, $offset)) {
+        $full = $m[0][0];
+        $pos = (int)$m[0][1];
+        $tag = strtolower($m[1][0]);
+        $afterOpen = $pos + strlen($full);
+
+        if ($skip = comment_skip($src, $pos)) {
+            $offset = $skip;
+            continue;
+        }
+        if ($tag === 'script' || $tag === 'style') {
+            $close = stripos($src, '</' . $tag, $afterOpen);
+            $offset = $close === false ? $afterOpen : $close + 1;
+            continue;
+        }
+
+        $n = $seen[$tag] = ($seen[$tag] ?? -1) + 1;
+        $key = $tag . ':' . $n;
+        if (isset($want[$key])) {
+            if (isset($void[$tag])) {
+                $found[$key] = [$pos, $afterOpen, null, null];
+            } else {
+                $closing = find_closing_tag($src, $tag, $afterOpen);
+                if ($closing === null) {
+                    return ['ok' => false, 'error' => "Не найден закрывающий тег </{$tag}> для блока {$key}."];
+                }
+                $found[$key] = [$pos, $afterOpen, $closing[0], $closing[1]];
+            }
+        }
+        // вложенные теги тоже считаем — нумерация должна совпадать с DOM
+        $offset = $afterOpen;
+    }
+
+    if (count($found) !== count($want)) {
+        $missing = implode(', ', array_keys(array_diff_key($want, $found)));
+        return ['ok' => false, 'error' => 'Не удалось найти в файле блоки: ' . $missing
+            . '. Возможно, страницу изменяет JavaScript. Перезагрузите редактор.'];
+    }
+
+    // блоки не должны пересекаться (редактор не присылает вложенные)
+    $ranges = $found;
+    uasort($ranges, fn(array $a, array $b): int => $a[0] <=> $b[0]);
+    $prevEnd = -1;
+    foreach ($ranges as $r) {
+        if ($r[0] < $prevEnd) {
+            return ['ok' => false, 'error' => 'Редактируемые блоки пересекаются. Перезагрузите редактор.'];
+        }
+        $prevEnd = $r[3] ?? $r[1];
+    }
+
+    uasort($found, fn(array $a, array $b): int => $b[0] <=> $a[0]);
+    $out = $src;
+    foreach ($found as $key => [$ts, $te, $cs, $ce]) {
+        $edit = $edits[$want[$key]];
+        if ($cs !== null && isset($edit['inner']) && is_string($edit['inner'])) {
+            $out = substr_replace($out, $edit['inner'], $te, $cs - $te);
+        }
+        if (!empty($edit['attrs'])) {
+            $tagStr = substr($src, $ts, $te - $ts);
+            $newTag = $tagStr;
+            foreach (['src', 'href'] as $a) {
+                if (array_key_exists($a, $edit['attrs'])) {
+                    $newTag = set_attr_in_tag($newTag, $a, (string)$edit['attrs'][$a]);
+                }
+            }
+            if ($newTag !== $tagStr) {
+                $out = substr_replace($out, $newTag, $ts, $te - $ts);
+            }
+        }
+    }
+    return ['ok' => true, 'html' => $out];
+}
+
 /** Считает элементы с атрибутом editable в исходнике (для панели). */
 function count_editable(string $src): int
 {
@@ -649,12 +743,25 @@ function do_save(): never
     if (!is_array($edits)) {
         json_out(['ok' => false, 'error' => 'Некорректные данные правок.'], 400);
     }
+    $by = (string)($_POST['by'] ?? 'attr'); // attr — по атрибутам editable, ordinal — свободный режим
+    if (!in_array($by, ['attr', 'ordinal'], true)) {
+        json_out(['ok' => false, 'error' => 'Некорректный способ адресации правок.'], 400);
+    }
     $norm = [];
     foreach ($edits as $e) {
         if (!is_array($e)) {
             json_out(['ok' => false, 'error' => 'Некорректные данные правок.'], 400);
         }
         $n = [];
+        if ($by === 'ordinal') {
+            if (!isset($e['tag'], $e['n'])
+                || !preg_match('/^[a-z][a-z0-9-]*$/i', (string)$e['tag'])
+                || (!is_int($e['n']) && !ctype_digit((string)$e['n']))) {
+                json_out(['ok' => false, 'error' => 'Некорректные данные правок.'], 400);
+            }
+            $n['tag'] = strtolower((string)$e['tag']);
+            $n['n'] = (int)$e['n'];
+        }
         if (isset($e['inner']) && is_string($e['inner'])) {
             $n['inner'] = $e['inner'];
         }
@@ -674,7 +781,7 @@ function do_save(): never
     }
 
     $src = (string)file_get_contents($path);
-    $res = patch_html($src, $norm);
+    $res = $by === 'ordinal' ? patch_by_ordinal($src, $norm) : patch_html($src, $norm);
     if (!$res['ok']) {
         json_out(['ok' => false, 'error' => $res['error']], 422);
     }
@@ -942,9 +1049,7 @@ function view_dashboard(): never
         $size = number_format((float)filesize(BASE_DIR . '/' . $f), 0, '', ' ');
         $mtime = date('d.m.Y H:i', (int)filemtime(BASE_DIR . '/' . $f));
         $blocks = count_editable((string)file_get_contents(BASE_DIR . '/' . $f));
-        // для неразмеченной страницы главное действие — «Разметить»
-        $markCls = $blocks > 0 ? '' : ' btn-primary';
-        $editCls = $blocks > 0 ? ' btn-primary' : '';
+        $blocksNote = $blocks > 0 ? 'блоков: ' . $blocks : 'без разметки — авторежим';
         $versions = list_versions_raw(versions_dir($f));
         $vcount = count($versions);
 
@@ -979,11 +1084,11 @@ HTML;
 <div class="card">
   <div class="file-row">
     <span class="file-name">{$fe}</span>
-    <span class="file-meta">{$size} Б · изменён {$mtime} · блоков: {$blocks}</span>
+    <span class="file-meta">{$size} Б · изменён {$mtime} · {$blocksNote}</span>
     <a class="btn" href="{$fe}" target="_blank">Открыть</a>
-    <a class="btn{$markCls}" href="{$self}?action=markup&file={$fu}">Разметить</a>
+    <a class="btn" href="{$self}?action=markup&file={$fu}">Разметить</a>
     <a class="btn" href="{$self}?action=source&file={$fu}">Код</a>
-    <a class="btn{$editCls}" href="{$self}?action=edit&file={$fu}">Редактировать</a>
+    <a class="btn btn-primary" href="{$self}?action=edit&file={$fu}">Редактировать</a>
   </div>
   <details{$open}>
     <summary>Версии ({$vcount})</summary>
@@ -1020,10 +1125,10 @@ HTML;
     </form>
   </details>
 </div>
-<p class="muted">Редактируемые блоки — это элементы с атрибутом <code>editable</code>
-(<code>&lt;h1 editable&gt;Заголовок&lt;/h1&gt;</code>). Их можно расставить тремя способами:
-кнопка «Разметить» (кликами прямо на странице, подходит для любых готовых страниц),
-вручную в редакторе «Код» или в исходнике на сервере.</p>
+<p class="muted">«Редактировать» работает с любой страницей: если блоки размечены атрибутом
+<code>editable</code>, редактируются они; страницу без разметки редактор открывает в свободном
+режиме — сам предлагает блоки, ничего не записывая в файл (из размеченной страницы он доступен
+по ссылке «Все блоки»). «Разметить» закрепляет набор блоков в файле, «Код» — правка исходного HTML.</p>
 HTML);
 }
 
@@ -1033,7 +1138,10 @@ function view_edit(): never
     $path = resolve_file($file, false);
 
     $html = (string)file_get_contents($path);
-    $inject = editor_inject($file, csrf_token(), (string)filemtime($path));
+    // страница без разметки (или ?all=1) редактируется в свободном режиме:
+    // блоки выбирает эвристика, атрибуты в файл не записываются
+    $mode = (isset($_GET['all']) || count_editable($html) === 0) ? 'free' : 'attr';
+    $inject = editor_inject($file, csrf_token(), (string)filemtime($path), $mode);
     $p = strripos($html, '</body>');
     $html = $p !== false ? substr_replace($html, $inject, $p, 0) : $html . $inject;
 
@@ -1182,16 +1290,18 @@ HTML);
 
 /* ===================== Клиентская часть редактора ===================== */
 
-function editor_inject(string $file, string $csrf, string $mtime): string
+function editor_inject(string $file, string $csrf, string $mtime, string $mode): string
 {
     $cfg = json_encode([
         'file'        => $file,
         'csrf'        => $csrf,
         'mtime'       => $mtime,
+        'mode'        => $mode,
         'endpoint'    => SELF_URL,
         'dashboard'   => SELF_URL,
         'versionsUrl' => SELF_URL . '?versions=' . rawurlencode($file),
         'markupUrl'   => SELF_URL . '?action=markup&file=' . rawurlencode($file),
+        'editAllUrl'  => SELF_URL . '?action=edit&file=' . rawurlencode($file) . '&all=1',
     ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
 
     $runtime = <<<'JS'
@@ -1232,7 +1342,58 @@ function editor_inject(string $file, string $csrf, string $mtime): string
   ].join('');
   document.head.appendChild(style);
 
-  /* ---- editable-элементы ---- */
+  /* ---- редактируемые блоки ---- */
+  // В свободном режиме (страница без разметки или ?all=1) блоки выбирает
+  // эвристика; атрибут editable ставится только в DOM и в файл не попадает,
+  // а правки адресуются парой (тег, порядковый номер тега в документе).
+  var BLOCK_TAGS = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'P', 'BLOCKQUOTE', 'FIGCAPTION',
+    'LI', 'DT', 'DD', 'TD', 'TH', 'BUTTON'];
+  var CONTAINER_TAGS = ['DIV', 'SECTION', 'ARTICLE', 'ASIDE', 'HEADER', 'FOOTER', 'MAIN',
+    'SPAN', 'A', 'STRONG', 'EM', 'B', 'I', 'U', 'SMALL', 'LABEL'];
+
+  function hasText(el) { return /\S/.test(el.textContent || ''); }
+  function hasDirectText(el) {
+    for (var i = 0; i < el.childNodes.length; i++) {
+      var n = el.childNodes[i];
+      if (n.nodeType === 3 && /\S/.test(n.nodeValue)) return true;
+    }
+    return false;
+  }
+  function isVisible(el) { return el.getClientRects().length > 0; }
+  function isCandidate(el) {
+    if (el.closest('[data-lp-editor]')) return false;
+    var t = el.tagName;
+    if (t === 'IMG') return isVisible(el);
+    if (BLOCK_TAGS.indexOf(t) !== -1) return hasText(el) && isVisible(el);
+    if (CONTAINER_TAGS.indexOf(t) !== -1) return hasDirectText(el) && isVisible(el);
+    return false;
+  }
+  function ordinalOf(el) {
+    var tag = el.tagName.toLowerCase();
+    var same = Array.prototype.filter.call(document.getElementsByTagName(tag), function (x) {
+      return !x.closest('[data-lp-editor]');
+    });
+    return { tag: tag, n: same.indexOf(el) };
+  }
+
+  var ordinals = null;
+  if (CFG.mode === 'free') {
+    var set = Array.prototype.filter.call(document.querySelectorAll('*'), isCandidate);
+    Array.prototype.forEach.call(document.querySelectorAll('[editable]'), function (el) {
+      if (!el.closest('[data-lp-editor]') && set.indexOf(el) === -1) set.push(el);
+    });
+    // только блоки верхнего уровня — вложенные друг в друга не нужны
+    set = set.filter(function (el) {
+      return !set.some(function (b) { return b !== el && b.contains(el); });
+    });
+    // порядковые номера фиксируем до любых правок DOM — они соответствуют файлу
+    ordinals = new Map();
+    set.forEach(function (el) {
+      ordinals.set(el, ordinalOf(el));
+      el.setAttribute('editable', '');
+    });
+  }
+
   var all = Array.prototype.slice.call(document.querySelectorAll('[editable]'));
   // Верхнеуровневые (не вложенные в другой editable) — единица сохранения.
   // Порядок совпадает с порядком открывающих тегов в исходном файле.
@@ -1252,6 +1413,19 @@ function editor_inject(string $file, string $csrf, string $mtime): string
       el.setAttribute('spellcheck', 'false');
       el.addEventListener('input', markDirty);
     }
+  });
+
+  // картинки внутри блоков тоже заменяемы по клику
+  top.forEach(function (el) {
+    if (el.tagName === 'IMG') return;
+    Array.prototype.forEach.call(el.querySelectorAll('img'), function (img) {
+      if (img.hasAttribute('editable')) return; // уже обработана выше
+      img.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        pickImage(img);
+      });
+    });
   });
 
   /* В режиме редактирования переходы по ссылкам отключены */
@@ -1343,8 +1517,8 @@ function editor_inject(string $file, string $csrf, string $mtime): string
   var status = document.createElement('span');
   status.id = 'lp-status';
   status.textContent = all.length
-    ? 'Редактирование · блоков: ' + all.length
-    : 'На странице нет элементов с атрибутом editable';
+    ? (CFG.mode === 'free' ? 'Свободный режим · блоков: ' : 'Редактирование · блоков: ') + all.length
+    : 'Не нашлось редактируемых блоков';
   bar.appendChild(status);
 
   function addBtn(label, title, onClick, cls) {
@@ -1400,8 +1574,12 @@ function editor_inject(string $file, string $csrf, string $mtime): string
     }
   });
   addLink('🕘 Версии', CFG.versionsUrl);
+  if (CFG.mode === 'free') {
+    addLink('✏ Разметить', CFG.markupUrl); // закрепить набор блоков в файле
+  } else {
+    addLink('✚ Все блоки', CFG.editAllUrl); // свободный режим поверх разметки
+  }
   addLink('✔ Готово', CFG.dashboard);
-  if (!all.length) addLink('✏ Разметить страницу', CFG.markupUrl);
   document.body.appendChild(bar);
 
   function setStatus(text) { status.textContent = text; }
@@ -1482,8 +1660,15 @@ function editor_inject(string $file, string $csrf, string $mtime): string
   /* ---- сбор правок и сохранение ---- */
   function collectEdits() {
     return top.map(function (el) {
+      var entry = {};
+      if (CFG.mode === 'free') {
+        var o = ordinals.get(el);
+        entry.tag = o.tag;
+        entry.n = o.n;
+      }
       if (el.tagName === 'IMG') {
-        return { attrs: { src: el.getAttribute('src') || '' } };
+        entry.attrs = { src: el.getAttribute('src') || '' };
+        return entry;
       }
       var clone = el.cloneNode(true);
       clone.querySelectorAll('[data-lp-editor]').forEach(function (n) { n.remove(); });
@@ -1491,7 +1676,7 @@ function editor_inject(string $file, string $csrf, string $mtime): string
         n.removeAttribute('contenteditable');
         n.removeAttribute('spellcheck');
       });
-      var entry = { inner: clone.innerHTML };
+      entry.inner = clone.innerHTML;
       if (el.tagName === 'A') {
         entry.attrs = { href: el.getAttribute('href') || '' };
       }
@@ -1508,6 +1693,7 @@ function editor_inject(string $file, string $csrf, string $mtime): string
     body.set('file', CFG.file);
     body.set('csrf', CFG.csrf);
     body.set('mtime', String(CFG.mtime));
+    body.set('by', CFG.mode === 'free' ? 'ordinal' : 'attr');
     body.set('edits', JSON.stringify(collectEdits()));
     fetch(CFG.endpoint, {
       method: 'POST',
@@ -1520,6 +1706,11 @@ function editor_inject(string $file, string $csrf, string $mtime): string
         if (!j.ok) throw new Error(j.error || 'Не удалось сохранить');
         dirty = false;
         CFG.mtime = j.mtime;
+        if (CFG.mode === 'free') {
+          // файл теперь совпадает с DOM — пересчитываем номера блоков,
+          // иначе добавленные при правке теги сместили бы адресацию
+          top.forEach(function (el) { ordinals.set(el, ordinalOf(el)); });
+        }
         setStatus(j.changed ? 'Сохранено ✓ (создана версия)' : 'Изменений нет — сохранять нечего');
       })
       .catch(function (e2) {
