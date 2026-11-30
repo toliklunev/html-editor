@@ -12,7 +12,7 @@
  * Служебные данные: lp-data/ (конфиг + версии), uploads/ (картинки).
  * Подробности: README.md, https://github.com/toliklunev/html-editor
  *
- * Требования: PHP 8.1+.
+ * Требования: PHP 7.1+ (проверено на 7.1–8.5).
  * Лицензия: MIT, Copyright (c) 2026 Anatoly Lunev (см. LICENSE).
  */
 declare(strict_types=1);
@@ -37,7 +37,12 @@ error_reporting(E_ALL);
 ini_set('display_errors', '0');
 
 session_name('LPEDITOR');
-session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'path' => '/']);
+if (PHP_VERSION_ID >= 70300) {
+    session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'path' => '/']);
+} else {
+    // до PHP 7.3 параметра samesite нет — дописываем его в path
+    session_set_cookie_params(0, '/; samesite=Lax', '', false, true);
+}
 session_start();
 
 define('LANG', detect_lang());
@@ -56,12 +61,9 @@ function route(): void
     if (isset($_GET['lang'])) {
         $l = $_GET['lang'];
         if (is_string($l) && isset(LANGS[$l])) {
-            setcookie(LANG_COOKIE, $l, [
-                'expires'  => time() + 365 * 86400,
-                'path'     => '/',
-                'httponly' => true,
-                'samesite' => 'Lax',
-            ]);
+            // заголовок вручную: setcookie() принимает SameSite только с PHP 7.3
+            header('Set-Cookie: ' . LANG_COOKIE . '=' . $l
+                . '; Max-Age=31536000; Path=/; HttpOnly; SameSite=Lax', false);
         }
         $q = $_GET;
         unset($q['lang']);
@@ -121,6 +123,24 @@ function e(string $s): string
     return htmlspecialchars($s, ENT_QUOTES, 'UTF-8');
 }
 
+/*
+ * Совместимость: код работает на PHP 7.1–8.x. Функции, которые завершают
+ * запрос через exit, объявлены как void (тип never есть только с PHP 8.1);
+ * расширения mbstring, ctype и fileinfo необязательны.
+ */
+
+/** Длина строки в символах UTF-8, даже без расширения mbstring. */
+function text_len(string $s): int
+{
+    return function_exists('mb_strlen') ? mb_strlen($s, 'UTF-8') : (int)preg_match_all('/./su', $s);
+}
+
+/** Пробельный символ (замена ctype_space без расширения ctype). */
+function is_space(string $ch): bool
+{
+    return $ch !== '' && strpos(" \t\n\r\f\v", $ch) !== false;
+}
+
 /* ============================ Локализация ============================ */
 /*
  * Строки интерфейса пишутся в коде по-английски и служат ключами
@@ -138,7 +158,7 @@ function detect_lang(): string
     $bestQ = -1.0;
     foreach (explode(',', (string)($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? '')) as $part) {
         $bits = explode(';', trim($part));
-        $code = strtolower(substr(trim($bits[0]), 0, 2));
+        $code = strtolower((string)substr(trim($bits[0]), 0, 2));
         $q = 1.0;
         foreach (array_slice($bits, 1) as $b) {
             if (preg_match('/^\s*q=([0-9.]+)/', $b, $m)) {
@@ -168,7 +188,9 @@ function t(string $s, array $vars = []): string
 /** Переводчик для шаблонов: в heredoc пишется {$T('Text')} — результат уже экранирован. */
 function tr(): Closure
 {
-    return fn(string $s, array $vars = []): string => e(t($s, $vars));
+    return function (string $s, array $vars = []): string {
+        return e(t($s, $vars));
+    };
 }
 
 /** Как t(), но возвращает HTML: текст экранируется, значения $html вставляются как есть. */
@@ -182,7 +204,7 @@ function th(string $s, array $html = []): string
 }
 
 /** Переводы для встраиваемого JS: только ключи, которые скрипт использует как T('…'). */
-function js_i18n(string $js): object
+function js_i18n(string $js): stdClass
 {
     $out = [];
     if (LANG === 'ru' && preg_match_all('/\bT\(\'([^\']*)\'/', $js, $m)) {
@@ -218,19 +240,20 @@ function fmt_size(int $bytes): string
     return t('{n} B', ['n' => number_format($bytes, 0, '', LANG === 'ru' ? ' ' : ',')]);
 }
 
-function fmt_date(DateTimeInterface|int $when, bool $seconds = false): string
+/** @param DateTimeInterface|int $when */
+function fmt_date($when, bool $seconds = false): string
 {
     $fmt = (LANG === 'ru' ? 'd.m.Y H:i' : 'Y-m-d H:i') . ($seconds ? ':s' : '');
     return is_int($when) ? date($fmt, $when) : $when->format($fmt);
 }
 
-function redirect(string $url): never
+function redirect(string $url): void
 {
     header('Location: ' . $url);
     exit;
 }
 
-function json_out(array $data, int $code = 200): never
+function json_out(array $data, int $code = 200): void
 {
     http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');
@@ -238,7 +261,7 @@ function json_out(array $data, int $code = 200): never
     exit;
 }
 
-function page_fail(string $msg, int $code = 400): never
+function page_fail(string $msg, int $code = 400): void
 {
     http_response_code($code);
     header('Content-Type: text/html; charset=utf-8');
@@ -328,11 +351,11 @@ function check_csrf_json(): void
 /** Проверяет относительный путь редактируемого файла и возвращает полный путь. */
 function resolve_file(string $name, bool $json): string
 {
-    $fail = function (string $msg) use ($json): never {
+    $fail = function (string $msg) use ($json): void {
         $json ? json_out(['ok' => false, 'error' => $msg], 400) : page_fail($msg);
     };
-    if ($name === '' || str_contains($name, "\0") || str_contains($name, '\\')
-        || $name[0] === '/' || str_contains($name, '//')) {
+    if ($name === '' || strpos($name, "\0") !== false || strpos($name, '\\') !== false
+        || $name[0] === '/' || strpos($name, '//') !== false) {
         $fail(t('Invalid file name.'));
     }
     // запрещены сегменты "..", "." и скрытые файлы/каталоги
@@ -352,7 +375,7 @@ function resolve_file(string $name, bool $json): string
     // симлинки наружу тоже не редактируем
     $real = realpath($path);
     $base = realpath(BASE_DIR);
-    if ($real === false || $base === false || !str_starts_with($real, $base . DIRECTORY_SEPARATOR)) {
+    if ($real === false || $base === false || strpos($real, $base . DIRECTORY_SEPARATOR) !== 0) {
         $fail(t('Invalid file name.'));
     }
     return $path;
@@ -458,7 +481,9 @@ function list_versions_raw(string $dir): array
     }
     $list = array_values(array_filter(
         scandir($dir) ?: [],
-        fn($f) => preg_match('/^\d{8}_\d{6}_[0-9a-f]+\.html$/', $f)
+        function ($f) {
+            return preg_match('/^\d{8}_\d{6}_[0-9a-f]+\.html$/', $f) === 1;
+        }
     ));
     rsort($list);
     return $list;
@@ -466,7 +491,7 @@ function list_versions_raw(string $dir): array
 
 function version_path(string $file, string $ver, bool $json): string
 {
-    $fail = function (string $msg) use ($json): never {
+    $fail = function (string $msg) use ($json): void {
         $json ? json_out(['ok' => false, 'error' => $msg], 400) : page_fail($msg);
     };
     if (!preg_match('/^\d{8}_\d{6}_[0-9a-f]+\.html$/', $ver)) {
@@ -590,7 +615,7 @@ function find_closing_tag(string $s, string $tag, int $from): ?array
 
         if ($open !== false && $open < $close) {
             $ch = $s[$open + 1 + $tl] ?? '';
-            if ($ch === '>' || $ch === '/' || ctype_space($ch)) {
+            if ($ch === '>' || $ch === '/' || is_space($ch)) {
                 $depth++;
             }
             $pos = $open + 1;
@@ -598,7 +623,7 @@ function find_closing_tag(string $s, string $tag, int $from): ?array
         }
 
         $ch = $s[$close + 2 + $tl] ?? '';
-        if ($ch === '>' || ctype_space($ch)) {
+        if ($ch === '>' || is_space($ch)) {
             $depth--;
             if ($depth === 0) {
                 $gt = strpos($s, '>', $close);
@@ -618,7 +643,9 @@ function set_attr_in_tag(string $tag, string $name, string $value): string
     if (preg_match($re, $tag)) {
         return (string)preg_replace_callback(
             $re,
-            fn(array $m): string => $m[1] . '"' . $esc . '"',
+            function (array $m) use ($esc): string {
+                return $m[1] . '"' . $esc . '"';
+            },
             $tag,
             1
         );
@@ -652,7 +679,7 @@ function remove_attr_in_tag(string $tag, string $name): string
 /** Если $pos внутри HTML-комментария — вернуть позицию после его конца, иначе 0. */
 function comment_skip(string $s, int $pos): int
 {
-    $start = strrpos(substr($s, 0, $pos), '<!--');
+    $start = strrpos((string)substr($s, 0, $pos), '<!--');
     if ($start === false) {
         return 0;
     }
@@ -720,7 +747,9 @@ function apply_marks(string $src, array $marks): array
         $offset = $pos + strlen($newTag);
     }
 
-    $missing = array_keys(array_filter($want, fn($v) => $v === false));
+    $missing = array_keys(array_filter($want, function ($v) {
+        return $v === false;
+    }));
     if ($missing) {
         return ['ok' => false, 'error' => t('Elements not found in the file: {list}. These blocks may be created by the page JavaScript and cannot be marked up; add the editable attribute manually in the code editor.', ['list' => implode(', ', $missing)])];
     }
@@ -788,7 +817,9 @@ function patch_by_ordinal(string $src, array $edits): array
 
     // блоки не должны пересекаться (редактор не присылает вложенные)
     $ranges = $found;
-    uasort($ranges, fn(array $a, array $b): int => $a[0] <=> $b[0]);
+    uasort($ranges, function (array $a, array $b): int {
+        return $a[0] <=> $b[0];
+    });
     $prevEnd = -1;
     foreach ($ranges as $r) {
         if ($r[0] < $prevEnd) {
@@ -797,7 +828,9 @@ function patch_by_ordinal(string $src, array $edits): array
         $prevEnd = $r[3] ?? $r[1];
     }
 
-    uasort($found, fn(array $a, array $b): int => $b[0] <=> $a[0]);
+    uasort($found, function (array $a, array $b): int {
+        return $b[0] <=> $a[0];
+    });
     $out = $src;
     foreach ($found as $key => [$ts, $te, $cs, $ce]) {
         $edit = $edits[$want[$key]];
@@ -849,11 +882,11 @@ function count_editable(string $src): int
 
 /* ============================== Экшены ============================== */
 
-function do_setup(): never
+function do_setup(): void
 {
     $p1 = (string)($_POST['pass1'] ?? '');
     $p2 = (string)($_POST['pass2'] ?? '');
-    if (mb_strlen($p1) < MIN_PASS_LEN) {
+    if (text_len($p1) < MIN_PASS_LEN) {
         view_setup(t('The password must be at least {n} characters long.', ['n' => MIN_PASS_LEN]));
     }
     if ($p1 !== $p2) {
@@ -887,7 +920,7 @@ function throttle_fail(): void
     @file_put_contents(THROTTLE_FILE, json_encode(['fails' => $fails, 'ts' => time()]), LOCK_EX);
 }
 
-function do_login(): never
+function do_login(): void
 {
     if ($msg = throttle_check()) {
         view_login($msg);
@@ -896,7 +929,7 @@ function do_login(): never
     $pass = (string)($_POST['password'] ?? '');
     if ($pass === '' || !password_verify($pass, (string)($cfg['password_hash'] ?? ''))) {
         throttle_fail();
-        usleep(500_000);
+        usleep(500000);
         view_login(t('Wrong password.'));
     }
     @unlink(THROTTLE_FILE);
@@ -905,7 +938,7 @@ function do_login(): never
     redirect(SELF_URL);
 }
 
-function do_passwd(): never
+function do_passwd(): void
 {
     check_csrf_page();
     $cfg = load_config();
@@ -916,7 +949,7 @@ function do_passwd(): never
     if (!password_verify($old, (string)($cfg['password_hash'] ?? ''))) {
         redirect(SELF_URL . '?err=badold');
     }
-    if (mb_strlen($p1) < MIN_PASS_LEN) {
+    if (text_len($p1) < MIN_PASS_LEN) {
         redirect(SELF_URL . '?err=short');
     }
     if ($p1 !== $p2) {
@@ -927,7 +960,7 @@ function do_passwd(): never
     redirect(SELF_URL . '?msg=passwd');
 }
 
-function do_save(): never
+function do_save(): void
 {
     check_csrf_json();
     $file = (string)($_POST['file'] ?? '');
@@ -950,7 +983,7 @@ function do_save(): never
         if ($by === 'ordinal') {
             if (!isset($e['tag'], $e['n'])
                 || !preg_match('/^[a-z][a-z0-9-]*$/i', (string)$e['tag'])
-                || (!is_int($e['n']) && !ctype_digit((string)$e['n']))) {
+                || (!is_int($e['n']) && !preg_match('/^\d+$/', (string)$e['n']))) {
                 json_out(['ok' => false, 'error' => t('Invalid edit data.')], 400);
             }
             $n['tag'] = strtolower((string)$e['tag']);
@@ -991,7 +1024,7 @@ function do_save(): never
     json_out(['ok' => true, 'changed' => $changed, 'mtime' => (string)filemtime($path)]);
 }
 
-function do_upload(): never
+function do_upload(): void
 {
     check_csrf_json();
     if (!isset($_FILES['image']) || !is_array($_FILES['image'])) {
@@ -1012,8 +1045,13 @@ function do_upload(): never
         'image/webp' => 'webp',
         'image/avif' => 'avif',
     ];
-    $finfo = new finfo(FILEINFO_MIME_TYPE);
-    $mime = (string)$finfo->file($f['tmp_name']);
+    // тип определяем по содержимому файла; без расширения fileinfo — через getimagesize()
+    if (class_exists('finfo')) {
+        $mime = (string)(new finfo(FILEINFO_MIME_TYPE))->file($f['tmp_name']);
+    } else {
+        $info = @getimagesize($f['tmp_name']);
+        $mime = is_array($info) ? (string)($info['mime'] ?? '') : '';
+    }
     if (!isset($mimeToExt[$mime])) {
         json_out(['ok' => false, 'error' => t('Only images are allowed: JPEG, PNG, GIF, WebP, AVIF.')], 400);
     }
@@ -1033,7 +1071,7 @@ function do_upload(): never
     json_out(['ok' => true, 'url' => $prefix . 'uploads/' . $name]);
 }
 
-function do_mark(): never
+function do_mark(): void
 {
     check_csrf_json();
     $file = (string)($_POST['file'] ?? '');
@@ -1047,7 +1085,7 @@ function do_mark(): never
     foreach ($marks as $mk) {
         if (!is_array($mk) || !isset($mk['tag'], $mk['n'])
             || !preg_match('/^[a-z][a-z0-9-]*$/i', (string)$mk['tag'])
-            || (!is_int($mk['n']) && !ctype_digit((string)$mk['n']))) {
+            || (!is_int($mk['n']) && !preg_match('/^\d+$/', (string)$mk['n']))) {
             json_out(['ok' => false, 'error' => t('Invalid markup data.')], 400);
         }
         $norm[] = ['tag' => strtolower((string)$mk['tag']), 'n' => (int)$mk['n']];
@@ -1075,7 +1113,7 @@ function do_mark(): never
     json_out(['ok' => true, 'changed' => $changed, 'mtime' => (string)filemtime($path)]);
 }
 
-function do_source_save(): never
+function do_source_save(): void
 {
     check_csrf_json();
     $file = (string)($_POST['file'] ?? '');
@@ -1103,7 +1141,7 @@ function do_source_save(): never
     json_out(['ok' => true, 'changed' => $changed, 'mtime' => (string)filemtime($path)]);
 }
 
-function do_restore(): never
+function do_restore(): void
 {
     check_csrf_page();
     $file = (string)($_POST['file'] ?? '');
@@ -1120,7 +1158,7 @@ function do_restore(): never
 
 /* ============================== Страницы ============================== */
 
-function layout(string $title, string $body): never
+function layout(string $title, string $body): void
 {
     $t = e($title);
     $lang = LANG;
@@ -1201,14 +1239,14 @@ HTML;
     exit;
 }
 
-function view_setup(string $error = ''): never
+function view_setup(string $error = ''): void
 {
     $T = tr();
     $err = $error !== '' ? '<div class="msg msg-err">' . e($error) . '</div>' : '';
     $self = e(SELF_URL);
     $note = th('The password is stored as a hash in {file}. If you forget it, delete this file and set a new one.',
         ['file' => '<code>lp-data/config.json</code>']);
-    layout(t('Editor setup'), <<<HTML
+    $body = <<<HTML
 <h1>{$T('First run of the editor')}</h1>
 {$err}
 <div class="card">
@@ -1223,15 +1261,16 @@ function view_setup(string $error = ''): never
   </form>
 </div>
 <p class="muted">{$note}</p>
-HTML);
+HTML;
+    layout(t('Editor setup'), $body);
 }
 
-function view_login(string $error = ''): never
+function view_login(string $error = ''): void
 {
     $T = tr();
     $err = $error !== '' ? '<div class="msg msg-err">' . e($error) . '</div>' : '';
     $self = e(SELF_URL);
-    layout(t('Log in to the editor'), <<<HTML
+    $body = <<<HTML
 <h1>{$T('Landing page editor')}</h1>
 {$err}
 <div class="card">
@@ -1242,10 +1281,11 @@ function view_login(string $error = ''): never
     <button class="btn btn-primary" type="submit">{$T('Log in')}</button>
   </form>
 </div>
-HTML);
+HTML;
+    layout(t('Log in to the editor'), $body);
 }
 
-function view_dashboard(): never
+function view_dashboard(): void
 {
     $T = tr();
     $self = e(SELF_URL);
@@ -1362,7 +1402,7 @@ HTML;
     $note = th('“Edit” works with any page: if blocks are marked with the {attr} attribute, those are edited; a page without markup opens in free mode, where the editor suggests blocks itself without writing anything to the file (a marked-up page can switch to it via the “All blocks” link). “Mark up” pins down the set of blocks in the file, “Code” edits the HTML source.',
         ['attr' => '<code>editable</code>']);
 
-    layout(t('Landing page editor'), <<<HTML
+    $body = <<<HTML
 <div class="topbar">
   <h1 style="margin:0">{$T('Landing page editor')} <small>{$T('HTML files, including subdirectories')}</small></h1>
   <form method="post" action="{$self}">
@@ -1390,10 +1430,11 @@ HTML;
   </details>
 </div>
 <p class="muted">{$note}</p>
-HTML);
+HTML;
+    layout(t('Landing page editor'), $body);
 }
 
-function view_edit(): never
+function view_edit(): void
 {
     $file = (string)($_GET['file'] ?? '');
     $path = resolve_file($file, false);
@@ -1413,7 +1454,7 @@ function view_edit(): never
     exit;
 }
 
-function view_preview(): never
+function view_preview(): void
 {
     $file = (string)($_GET['file'] ?? '');
     resolve_file($file, false);
@@ -1479,7 +1520,7 @@ function diff_lines(string $old, string $new): array
 
     $ma = $endA - $start;
     $mb = $endB - $start;
-    if ($ma > 0 && $mb > 0 && $ma * $mb <= 2_000_000) {
+    if ($ma > 0 && $mb > 0 && $ma * $mb <= 2000000) {
         $ops = array_merge($ops, lcs_ops(array_slice($a, $start, $ma), array_slice($b, $start, $mb)));
     } else {
         // слишком большая или тривиальная середина — показываем как замену блока
@@ -1593,7 +1634,7 @@ function render_diff_html(array $ops): string
     return $html;
 }
 
-function view_diff(): never
+function view_diff(): void
 {
     $T = tr();
     $file = (string)($_GET['file'] ?? '');
@@ -1627,7 +1668,7 @@ function view_diff(): never
         . '&a=' . rawurlencode($b === '' ? 'current' : $b)
         . '&b=' . rawurlencode($a === '' ? 'current' : $a));
 
-    layout(t('Compare: {file}', ['file' => $file]), <<<HTML
+    $body = <<<HTML
 <div class="topbar">
   <h1 style="margin:0">{$T('Compare: {file}', ['file' => $file])}</h1>
   <a class="btn btn-sm" href="{$self}?versions={$fu}">{$T('← Back to versions')}</a>
@@ -1644,10 +1685,11 @@ function view_diff(): never
 <div class="d-wrap">
 {$diffHtml}
 </div>
-HTML);
+HTML;
+    layout(t('Compare: {file}', ['file' => $file]), $body);
 }
 
-function view_markup(): never
+function view_markup(): void
 {
     $file = (string)($_GET['file'] ?? '');
     $path = resolve_file($file, false);
@@ -1664,7 +1706,7 @@ function view_markup(): never
     exit;
 }
 
-function view_source(): never
+function view_source(): void
 {
     $T = tr();
     $file = (string)($_GET['file'] ?? '');
@@ -1745,7 +1787,7 @@ JS;
         'i18n'     => js_i18n($script),
     ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
 
-    layout(t('Code: {file}', ['file' => $file]), <<<HTML
+    $body = <<<HTML
 <div class="topbar">
   <h1 style="margin:0">{$T('Code: {file}', ['file' => $file])}</h1>
   <span>
@@ -1767,7 +1809,8 @@ JS;
 window.__LP_SRC = {$cfgJs};
 {$script}
 </script>
-HTML);
+HTML;
+    layout(t('Code: {file}', ['file' => $file]), $body);
 }
 
 /* ===================== Клиентская часть редактора ===================== */
@@ -2442,7 +2485,10 @@ JS;
 function ru_strings(): array
 {
     static $dict = null;
-    return $dict ??= [
+    if ($dict !== null) {
+        return $dict;
+    }
+    return $dict = [
         // общее
         '← Back' => '← Назад',
         '{n} B' => '{n} Б',

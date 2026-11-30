@@ -27,7 +27,7 @@ password.
 
 ## Quick start
 
-Try it locally (requires PHP 8.1+ or Docker):
+Try it locally (requires PHP 7.1+ or Docker):
 
 ```bash
 git clone https://github.com/toliklunev/html-editor.git
@@ -61,7 +61,9 @@ page without any markup.
 3. Open `https://your-site/editor.php` — on the first run the editor asks you to
    set a password (stored as a hash in `lp-data/config.json`).
 
-Requirements: PHP 8.1+ (tested on 8.3), write access to the site directory.
+Requirements: PHP 7.1 or newer (tested on every release from 7.1 to 8.5), write access
+to the site directory. No extensions beyond the default ones are needed: `mbstring`,
+`ctype` and `fileinfo` are used when available but are not required.
 Visitors notice nothing: browsers ignore the `editable` attribute, and the page
 remains plain static HTML served without PHP.
 
