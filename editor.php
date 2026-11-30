@@ -67,7 +67,7 @@ function route(): void
 
     if (!is_authed()) {
         // Для AJAX отвечаем JSON-ошибкой, для страниц — форма входа
-        if (in_array($action, ['save', 'upload'], true)) {
+        if (in_array($action, ['save', 'upload', 'mark', 'source_save'], true)) {
             json_out(['ok' => false, 'error' => 'Сессия истекла. Войдите заново.'], 401);
         }
         view_login();
@@ -75,13 +75,17 @@ function route(): void
     }
 
     switch ($action) {
-        case 'edit':     view_edit();   return;
-        case 'save':     do_save();     return;
-        case 'upload':   do_upload();   return;
-        case 'restore':  do_restore();  return;
-        case 'preview':  view_preview();return;
-        case 'passwd':   do_passwd();   return;
-        default:         view_dashboard(); return;
+        case 'edit':        view_edit();      return;
+        case 'markup':      view_markup();    return;
+        case 'source':      view_source();    return;
+        case 'save':        do_save();        return;
+        case 'mark':        do_mark();        return;
+        case 'source_save': do_source_save(); return;
+        case 'upload':      do_upload();      return;
+        case 'restore':     do_restore();     return;
+        case 'preview':     view_preview();   return;
+        case 'passwd':      do_passwd();      return;
+        default:            view_dashboard(); return;
     }
 }
 
@@ -310,6 +314,12 @@ function patch_html(string $src, array $edits): array
         $attrs = $m[2][0];
         $afterOpen = $pos + strlen($full);
 
+        // теги внутри HTML-комментариев — не элементы, пропускаем
+        if ($skip = comment_skip($out, $pos)) {
+            $offset = $skip;
+            continue;
+        }
+
         // Содержимое <script>/<style> не сканируем — там не бывает editable-элементов
         if ($tag === 'script' || $tag === 'style') {
             $close = stripos($out, '</' . $tag, $afterOpen);
@@ -421,6 +431,133 @@ function set_attr_in_tag(string $tag, string $name, string $value): string
         return substr($tag, 0, -2) . ' ' . $name . '="' . $esc . '" />';
     }
     return substr($tag, 0, -1) . ' ' . $name . '="' . $esc . '">';
+}
+
+/** Добавляет булев атрибут editable в строку открывающего тега. */
+function add_editable_to_tag(string $tag): string
+{
+    if (substr($tag, -2) === '/>') {
+        return substr($tag, 0, -2) . ' editable />';
+    }
+    return substr($tag, 0, -1) . ' editable>';
+}
+
+/** Удаляет атрибут из строки открывающего тега. */
+function remove_attr_in_tag(string $tag, string $name): string
+{
+    return (string)preg_replace(
+        '/\s' . preg_quote($name, '/') . '(\s*=\s*("[^"]*"|\'[^\']*\'|[^\s>\/]*))?(?=[\s>\/])/i',
+        '',
+        $tag,
+        1
+    );
+}
+
+/** Если $pos внутри HTML-комментария — вернуть позицию после его конца, иначе 0. */
+function comment_skip(string $s, int $pos): int
+{
+    $start = strrpos(substr($s, 0, $pos), '<!--');
+    if ($start === false) {
+        return 0;
+    }
+    $end = strpos($s, '-->', $start);
+    if ($end !== false && $end + 3 <= $pos) {
+        return 0; // комментарий закрылся раньше
+    }
+    return $end === false ? strlen($s) : $end + 3;
+}
+
+/*
+ * Режим разметки: клиент присылает желаемый набор editable-элементов
+ * в виде пар (имя тега, порядковый номер среди тегов этого имени).
+ * Сервер проходит по исходнику, добавляет атрибут editable нужным тегам
+ * и снимает его с остальных. Нумерация на клиенте и сервере совпадает:
+ * обе стороны считают элементы в порядке документа, не считая содержимое
+ * комментариев и <script>/<style>.
+ */
+function apply_marks(string $src, array $marks): array
+{
+    $want = [];
+    foreach ($marks as $mk) {
+        $want[$mk['tag'] . ':' . $mk['n']] = false; // false = ещё не встречен
+    }
+
+    $tagRe = '/<([a-zA-Z][a-zA-Z0-9-]*)((?:"[^"]*"|\'[^\']*\'|[^>"\'])*)>/';
+    $out = $src;
+    $offset = 0;
+    $seen = [];
+
+    while (preg_match($tagRe, $out, $m, PREG_OFFSET_CAPTURE, $offset)) {
+        $full = $m[0][0];
+        $pos = (int)$m[0][1];
+        $tag = strtolower($m[1][0]);
+        $attrs = $m[2][0];
+        $afterOpen = $pos + strlen($full);
+
+        if ($skip = comment_skip($out, $pos)) {
+            $offset = $skip;
+            continue;
+        }
+        if ($tag === 'script' || $tag === 'style') {
+            $close = stripos($out, '</' . $tag, $afterOpen);
+            $offset = $close === false ? $afterOpen : $close + 1;
+            continue;
+        }
+
+        $n = $seen[$tag] = ($seen[$tag] ?? -1) + 1;
+        $key = $tag . ':' . $n;
+        $isWanted = array_key_exists($key, $want);
+        if ($isWanted) {
+            $want[$key] = true;
+        }
+        $has = (bool)preg_match('/(?:^|\s)editable(?=[\s=\/]|$)/i', $attrs);
+
+        if ($isWanted && !$has) {
+            $newTag = add_editable_to_tag($full);
+        } elseif (!$isWanted && $has) {
+            $newTag = remove_attr_in_tag($full, 'editable');
+        } else {
+            $offset = $afterOpen;
+            continue;
+        }
+        $out = substr_replace($out, $newTag, $pos, strlen($full));
+        $offset = $pos + strlen($newTag);
+    }
+
+    $missing = array_keys(array_filter($want, fn($v) => $v === false));
+    if ($missing) {
+        return ['ok' => false, 'error' => 'Не удалось найти в файле элементы: ' . implode(', ', $missing)
+            . '. Возможно, эти блоки создаёт JavaScript страницы — их нельзя разметить; '
+            . 'добавьте атрибут editable вручную через редактор кода.'];
+    }
+    return ['ok' => true, 'html' => $out];
+}
+
+/** Считает элементы с атрибутом editable в исходнике (для панели). */
+function count_editable(string $src): int
+{
+    $tagRe = '/<([a-zA-Z][a-zA-Z0-9-]*)((?:"[^"]*"|\'[^\']*\'|[^>"\'])*)>/';
+    $count = 0;
+    $offset = 0;
+    while (preg_match($tagRe, $src, $m, PREG_OFFSET_CAPTURE, $offset)) {
+        $pos = (int)$m[0][1];
+        $tag = strtolower($m[1][0]);
+        $afterOpen = $pos + strlen($m[0][0]);
+        if ($skip = comment_skip($src, $pos)) {
+            $offset = $skip;
+            continue;
+        }
+        if ($tag === 'script' || $tag === 'style') {
+            $close = stripos($src, '</' . $tag, $afterOpen);
+            $offset = $close === false ? $afterOpen : $close + 1;
+            continue;
+        }
+        if (preg_match('/(?:^|\s)editable(?=[\s=\/]|$)/i', $m[2][0])) {
+            $count++;
+        }
+        $offset = $afterOpen;
+    }
+    return $count;
 }
 
 /* ============================== Экшены ============================== */
@@ -588,6 +725,76 @@ function do_upload(): never
     json_out(['ok' => true, 'url' => 'uploads/' . $name]);
 }
 
+function do_mark(): never
+{
+    check_csrf_json();
+    $file = (string)($_POST['file'] ?? '');
+    $path = resolve_file($file, true);
+
+    $marks = json_decode((string)($_POST['marks'] ?? ''), true);
+    if (!is_array($marks)) {
+        json_out(['ok' => false, 'error' => 'Некорректные данные разметки.'], 400);
+    }
+    $norm = [];
+    foreach ($marks as $mk) {
+        if (!is_array($mk) || !isset($mk['tag'], $mk['n'])
+            || !preg_match('/^[a-z][a-z0-9-]*$/i', (string)$mk['tag'])
+            || (!is_int($mk['n']) && !ctype_digit((string)$mk['n']))) {
+            json_out(['ok' => false, 'error' => 'Некорректные данные разметки.'], 400);
+        }
+        $norm[] = ['tag' => strtolower((string)$mk['tag']), 'n' => (int)$mk['n']];
+    }
+
+    clearstatcache(true, $path);
+    $clientMtime = (string)($_POST['mtime'] ?? '');
+    if ($clientMtime !== '' && $clientMtime !== (string)filemtime($path)) {
+        json_out(['ok' => false, 'error' => 'Файл был изменён вне этого редактора. Перезагрузите страницу разметки.'], 409);
+    }
+
+    $src = (string)file_get_contents($path);
+    $res = apply_marks($src, $norm);
+    if (!$res['ok']) {
+        json_out(['ok' => false, 'error' => $res['error']], 422);
+    }
+    $changed = $res['html'] !== $src;
+    if ($changed) {
+        snapshot($file);
+        if (!atomic_write($path, $res['html'])) {
+            json_out(['ok' => false, 'error' => 'Не удалось записать файл. Проверьте права на директорию.'], 500);
+        }
+    }
+    clearstatcache(true, $path);
+    json_out(['ok' => true, 'changed' => $changed, 'mtime' => (string)filemtime($path)]);
+}
+
+function do_source_save(): never
+{
+    check_csrf_json();
+    $file = (string)($_POST['file'] ?? '');
+    $path = resolve_file($file, true);
+    if (!isset($_POST['content']) || !is_string($_POST['content'])) {
+        json_out(['ok' => false, 'error' => 'Нет содержимого.'], 400);
+    }
+    $content = $_POST['content'];
+
+    clearstatcache(true, $path);
+    $clientMtime = (string)($_POST['mtime'] ?? '');
+    if ($clientMtime !== '' && $clientMtime !== (string)filemtime($path)) {
+        json_out(['ok' => false, 'error' => 'Файл был изменён вне этого редактора. Скопируйте свои правки, перезагрузите страницу и повторите.'], 409);
+    }
+
+    $src = (string)file_get_contents($path);
+    $changed = $content !== $src;
+    if ($changed) {
+        snapshot($file);
+        if (!atomic_write($path, $content)) {
+            json_out(['ok' => false, 'error' => 'Не удалось записать файл. Проверьте права на директорию.'], 500);
+        }
+    }
+    clearstatcache(true, $path);
+    json_out(['ok' => true, 'changed' => $changed, 'mtime' => (string)filemtime($path)]);
+}
+
 function do_restore(): never
 {
     check_csrf_page();
@@ -734,6 +941,10 @@ function view_dashboard(): never
         $fu = e(rawurlencode($f));
         $size = number_format((float)filesize(BASE_DIR . '/' . $f), 0, '', ' ');
         $mtime = date('d.m.Y H:i', (int)filemtime(BASE_DIR . '/' . $f));
+        $blocks = count_editable((string)file_get_contents(BASE_DIR . '/' . $f));
+        // для неразмеченной страницы главное действие — «Разметить»
+        $markCls = $blocks > 0 ? '' : ' btn-primary';
+        $editCls = $blocks > 0 ? ' btn-primary' : '';
         $versions = list_versions_raw(versions_dir($f));
         $vcount = count($versions);
 
@@ -768,9 +979,11 @@ HTML;
 <div class="card">
   <div class="file-row">
     <span class="file-name">{$fe}</span>
-    <span class="file-meta">{$size} Б · изменён {$mtime}</span>
+    <span class="file-meta">{$size} Б · изменён {$mtime} · блоков: {$blocks}</span>
     <a class="btn" href="{$fe}" target="_blank">Открыть</a>
-    <a class="btn btn-primary" href="{$self}?action=edit&file={$fu}">Редактировать</a>
+    <a class="btn{$markCls}" href="{$self}?action=markup&file={$fu}">Разметить</a>
+    <a class="btn" href="{$self}?action=source&file={$fu}">Код</a>
+    <a class="btn{$editCls}" href="{$self}?action=edit&file={$fu}">Редактировать</a>
   </div>
   <details{$open}>
     <summary>Версии ({$vcount})</summary>
@@ -807,8 +1020,10 @@ HTML;
     </form>
   </details>
 </div>
-<p class="muted">Чтобы сделать элемент редактируемым, добавьте ему атрибут <code>editable</code> в HTML:
-<code>&lt;h1 editable&gt;Заголовок&lt;/h1&gt;</code>, <code>&lt;img editable src="…"&gt;</code>.</p>
+<p class="muted">Редактируемые блоки — это элементы с атрибутом <code>editable</code>
+(<code>&lt;h1 editable&gt;Заголовок&lt;/h1&gt;</code>). Их можно расставить тремя способами:
+кнопка «Разметить» (кликами прямо на странице, подходит для любых готовых страниц),
+вручную в редакторе «Код» или в исходнике на сервере.</p>
 HTML);
 }
 
@@ -856,6 +1071,115 @@ HTML;
     exit;
 }
 
+function view_markup(): never
+{
+    $file = (string)($_GET['file'] ?? '');
+    $path = resolve_file($file, false);
+
+    $html = (string)file_get_contents($path);
+    $inject = markup_inject($file, csrf_token(), (string)filemtime($path));
+    $p = strripos($html, '</body>');
+    $html = $p !== false ? substr_replace($html, $inject, $p, 0) : $html . $inject;
+
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: no-store');
+    header('X-Robots-Tag: noindex');
+    echo $html;
+    exit;
+}
+
+function view_source(): never
+{
+    $file = (string)($_GET['file'] ?? '');
+    $path = resolve_file($file, false);
+    $fe = e($file);
+    $self = e(SELF_URL);
+    $fu = e(rawurlencode($file));
+    $src = e((string)file_get_contents($path));
+    $cfgJs = json_encode([
+        'file'     => $file,
+        'csrf'     => csrf_token(),
+        'mtime'    => (string)filemtime($path),
+        'endpoint' => SELF_URL,
+    ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
+
+    layout('Код: ' . $file, <<<HTML
+<div class="topbar">
+  <h1 style="margin:0">Код: {$fe}</h1>
+  <span>
+    <a class="btn btn-sm" href="{$self}">← Назад</a>
+    <a class="btn btn-sm" href="{$self}?action=markup&file={$fu}">Разметить</a>
+    <a class="btn btn-sm" href="{$self}?action=edit&file={$fu}">Визуальный редактор</a>
+  </span>
+</div>
+<div class="card">
+  <textarea id="lp-src" spellcheck="false" autocomplete="off" style="width:100%;height:calc(100vh - 280px);
+    min-height:320px;font:13px/1.5 ui-monospace,'Cascadia Code',Consolas,monospace;border:1px solid #d1d5db;
+    border-radius:8px;padding:12px;resize:vertical;white-space:pre;overflow:auto;color-scheme:light">{$src}</textarea>
+  <div style="display:flex;gap:12px;align-items:center;margin-top:12px;flex-wrap:wrap">
+    <button class="btn btn-primary" id="lp-save-btn" type="button">💾 Сохранить (Ctrl+S)</button>
+    <span class="muted" id="lp-src-status">Каждое сохранение создаёт версию — откат на главной странице.</span>
+  </div>
+</div>
+<script>
+(function () {
+  var C = {$cfgJs};
+  var ta = document.getElementById('lp-src');
+  var btn = document.getElementById('lp-save-btn');
+  var st = document.getElementById('lp-src-status');
+  var dirty = false;
+
+  ta.addEventListener('input', function () {
+    dirty = true;
+    st.textContent = 'Есть несохранённые изменения';
+  });
+  window.addEventListener('beforeunload', function (ev) {
+    if (dirty) { ev.preventDefault(); ev.returnValue = ''; }
+  });
+  ta.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Tab') {
+      ev.preventDefault();
+      ta.setRangeText('  ', ta.selectionStart, ta.selectionEnd, 'end');
+      dirty = true;
+    }
+  });
+  document.addEventListener('keydown', function (ev) {
+    var k = ev.key.toLowerCase();
+    if ((ev.ctrlKey || ev.metaKey) && (k === 's' || k === 'ы')) {
+      ev.preventDefault();
+      save();
+    }
+  });
+  btn.addEventListener('click', save);
+
+  function save() {
+    st.textContent = 'Сохранение…';
+    var body = new URLSearchParams();
+    body.set('action', 'source_save');
+    body.set('file', C.file);
+    body.set('csrf', C.csrf);
+    body.set('mtime', C.mtime);
+    body.set('content', ta.value);
+    fetch(C.endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      body: body.toString(),
+      credentials: 'same-origin'
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) throw new Error(j.error || 'Не удалось сохранить');
+        dirty = false;
+        C.mtime = j.mtime;
+        st.textContent = j.changed ? 'Сохранено ✓ (создана версия)' : 'Изменений нет — сохранять нечего';
+      })
+      .catch(function (e2) { st.textContent = 'Ошибка: ' + e2.message; });
+  }
+})();
+</script>
+HTML);
+}
+
 /* ===================== Клиентская часть редактора ===================== */
 
 function editor_inject(string $file, string $csrf, string $mtime): string
@@ -867,6 +1191,7 @@ function editor_inject(string $file, string $csrf, string $mtime): string
         'endpoint'    => SELF_URL,
         'dashboard'   => SELF_URL,
         'versionsUrl' => SELF_URL . '?versions=' . rawurlencode($file),
+        'markupUrl'   => SELF_URL . '?action=markup&file=' . rawurlencode($file),
     ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
 
     $runtime = <<<'JS'
@@ -1076,6 +1401,7 @@ function editor_inject(string $file, string $csrf, string $mtime): string
   });
   addLink('🕘 Версии', CFG.versionsUrl);
   addLink('✔ Готово', CFG.dashboard);
+  if (!all.length) addLink('✏ Разметить страницу', CFG.markupUrl);
   document.body.appendChild(bar);
 
   function setStatus(text) { status.textContent = text; }
@@ -1201,6 +1527,212 @@ function editor_inject(string $file, string $csrf, string $mtime): string
         alert('Ошибка сохранения: ' + e2.message);
       })
       .finally(function () { saving = false; });
+  }
+})();
+JS;
+
+    return "\n<script data-lp-editor>\nwindow.__LP_CFG = {$cfg};\n{$runtime}\n</script>\n";
+}
+
+/* =================== Клиентская часть режима разметки =================== */
+
+function markup_inject(string $file, string $csrf, string $mtime): string
+{
+    $cfg = json_encode([
+        'file'      => $file,
+        'csrf'      => $csrf,
+        'mtime'     => $mtime,
+        'endpoint'  => SELF_URL,
+        'dashboard' => SELF_URL,
+        'editUrl'   => SELF_URL . '?action=edit&file=' . rawurlencode($file),
+    ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
+
+    $runtime = <<<'JS'
+(function () {
+  'use strict';
+  var CFG = window.__LP_CFG;
+  var touched = false;
+
+  var style = document.createElement('style');
+  style.setAttribute('data-lp-editor', '');
+  style.textContent = [
+    '.lp-mk-cand{cursor:pointer}',
+    '.lp-mk-cand:hover{outline:2px dashed rgba(107,114,128,.9);outline-offset:2px}',
+    '.lp-mk-sel{outline:2px solid #2563eb !important;outline-offset:2px;background:rgba(37,99,235,.08)}',
+    'body{padding-bottom:90px !important}',
+    '#lp-bar{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:2147483647;',
+    'display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:center;',
+    'background:#111827;color:#f9fafb;padding:10px 14px;border-radius:14px;',
+    'box-shadow:0 10px 30px rgba(0,0,0,.35);max-width:calc(100vw - 24px);',
+    "font:14px/1.4 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}",
+    '#lp-bar button,#lp-bar a{font:inherit;border:0;border-radius:9px;padding:7px 13px;cursor:pointer;',
+    'background:#374151;color:#f9fafb;text-decoration:none;white-space:nowrap}',
+    '#lp-bar button:hover,#lp-bar a:hover{background:#4b5563}',
+    '#lp-bar .lp-primary{background:#2563eb}',
+    '#lp-bar .lp-primary:hover{background:#1d4ed8}',
+    '#lp-status{opacity:.8;white-space:nowrap}'
+  ].join('');
+  document.head.appendChild(style);
+
+  /* ---- кандидаты: блоки, которые имеет смысл делать редактируемыми ---- */
+  var BLOCK_TAGS = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'P', 'BLOCKQUOTE', 'FIGCAPTION',
+    'LI', 'DT', 'DD', 'TD', 'TH', 'BUTTON'];
+  var CONTAINER_TAGS = ['DIV', 'SECTION', 'ARTICLE', 'ASIDE', 'HEADER', 'FOOTER', 'MAIN',
+    'SPAN', 'A', 'STRONG', 'EM', 'B', 'I', 'U', 'SMALL', 'LABEL'];
+
+  function hasText(el) { return /\S/.test(el.textContent || ''); }
+  function hasDirectText(el) {
+    for (var i = 0; i < el.childNodes.length; i++) {
+      var n = el.childNodes[i];
+      if (n.nodeType === 3 && /\S/.test(n.nodeValue)) return true;
+    }
+    return false;
+  }
+  function isVisible(el) { return el.getClientRects().length > 0; }
+  function isCandidate(el) {
+    if (el.closest('[data-lp-editor]')) return false;
+    var t = el.tagName;
+    if (t === 'IMG') return isVisible(el);
+    if (BLOCK_TAGS.indexOf(t) !== -1) return hasText(el) && isVisible(el);
+    // контейнеры — только если несут текст непосредственно (не через детей)
+    if (CONTAINER_TAGS.indexOf(t) !== -1) return hasDirectText(el) && isVisible(el);
+    return false;
+  }
+
+  var candidates = Array.prototype.filter.call(document.querySelectorAll('*'), isCandidate);
+  // уже размеченные элементы управляемы всегда, даже если эвристика их не выбрала бы
+  Array.prototype.forEach.call(document.querySelectorAll('[editable]'), function (el) {
+    if (!el.closest('[data-lp-editor]') && candidates.indexOf(el) === -1) candidates.push(el);
+  });
+  candidates.forEach(function (el) { el.classList.add('lp-mk-cand'); });
+
+  var selected = [];
+  function isSel(el) { return selected.indexOf(el) !== -1; }
+  function select(el) {
+    if (!isSel(el)) { selected.push(el); el.classList.add('lp-mk-sel'); }
+  }
+  function deselect(el) {
+    var i = selected.indexOf(el);
+    if (i !== -1) { selected.splice(i, 1); el.classList.remove('lp-mk-sel'); }
+  }
+  function clearAll() { selected.slice().forEach(deselect); }
+  function autoSelect() {
+    clearAll();
+    // берём кандидатов верхнего уровня — не вложенных в другого кандидата
+    candidates.forEach(function (el) {
+      var p = el.parentElement;
+      if (!p || !p.closest('.lp-mk-cand')) select(el);
+    });
+  }
+
+  /* ---- панель ---- */
+  var bar = document.createElement('div');
+  bar.id = 'lp-bar';
+  bar.setAttribute('data-lp-editor', '');
+  bar.addEventListener('mousedown', function (ev) { ev.preventDefault(); });
+
+  var status = document.createElement('span');
+  status.id = 'lp-status';
+  bar.appendChild(status);
+
+  function addBtn(label, title, onClick, cls) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    if (title) b.title = title;
+    if (cls) b.className = cls;
+    b.addEventListener('click', onClick);
+    bar.appendChild(b);
+    return b;
+  }
+  function addLink(label, href) {
+    var a = document.createElement('a');
+    a.textContent = label;
+    a.href = href;
+    bar.appendChild(a);
+    return a;
+  }
+
+  addBtn('💾 Сохранить разметку', 'Записать атрибуты editable в файл (создаётся версия)', saveMarks, 'lp-primary');
+  addBtn('⚡ Авто', 'Автоматически предложить блоки заново', function () {
+    touched = true;
+    autoSelect();
+    update();
+  });
+  addBtn('∅ Снять всё', 'Убрать выбор со всех блоков', function () {
+    touched = true;
+    clearAll();
+    update();
+  });
+  addLink('↩ Отмена', CFG.dashboard);
+  document.body.appendChild(bar);
+
+  function update() {
+    status.textContent = 'Разметка: кликайте по блокам · выбрано: ' + selected.length;
+  }
+
+  /* ---- стартовое состояние ---- */
+  var pre = candidates.filter(function (el) { return el.hasAttribute('editable'); });
+  if (pre.length) {
+    pre.forEach(select); // страница уже размечена — показываем как есть
+  } else {
+    autoSelect();        // чистая страница — предлагаем автоматически
+  }
+  update();
+
+  /* ---- взаимодействие со страницей ---- */
+  document.addEventListener('click', function (ev) {
+    if (ev.target.closest('[data-lp-editor]')) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    var el = ev.target.closest('.lp-mk-cand');
+    if (!el) return;
+    touched = true;
+    if (isSel(el)) deselect(el); else select(el);
+    update();
+  }, true);
+
+  document.addEventListener('submit', function (ev) {
+    if (!ev.target.closest('[data-lp-editor]')) ev.preventDefault();
+  }, true);
+
+  window.addEventListener('beforeunload', function (ev) {
+    if (touched) { ev.preventDefault(); ev.returnValue = ''; }
+  });
+
+  /* ---- сохранение ---- */
+  function ordinalOf(el) {
+    var tag = el.tagName.toLowerCase();
+    var same = Array.prototype.filter.call(document.getElementsByTagName(tag), function (x) {
+      return !x.closest('[data-lp-editor]');
+    });
+    return { tag: tag, n: same.indexOf(el) };
+  }
+
+  function saveMarks() {
+    status.textContent = 'Сохранение…';
+    var body = new URLSearchParams();
+    body.set('action', 'mark');
+    body.set('file', CFG.file);
+    body.set('csrf', CFG.csrf);
+    body.set('mtime', String(CFG.mtime));
+    body.set('marks', JSON.stringify(selected.map(ordinalOf)));
+    fetch(CFG.endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      body: body.toString(),
+      credentials: 'same-origin'
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) throw new Error(j.error || 'Не удалось сохранить разметку');
+        touched = false;
+        location.href = CFG.editUrl; // сразу открываем режим редактирования
+      })
+      .catch(function (e2) {
+        update();
+        alert('Ошибка: ' + e2.message);
+      });
   }
 })();
 JS;
