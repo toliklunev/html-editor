@@ -84,6 +84,7 @@ function route(): void
         case 'upload':      do_upload();      return;
         case 'restore':     do_restore();     return;
         case 'preview':     view_preview();   return;
+        case 'diff':        view_diff();      return;
         case 'passwd':      do_passwd();      return;
         default:            view_dashboard(); return;
     }
@@ -968,6 +969,18 @@ label { font-size: 14px; color: #374151; }
 .muted { color: #6b7280; font-size: 13px; }
 .topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
 .topbar form { margin: 0; }
+.d-wrap { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; overflow-x: auto;
+          padding: 8px 0; font: 12.5px/1.55 ui-monospace, "Cascadia Code", Consolas, monospace; }
+.d-line { display: grid; grid-template-columns: 3.2em 3.2em 1.1em 1fr; white-space: pre-wrap;
+          word-break: break-all; }
+.d-no { color: #9ca3af; text-align: right; padding-right: 8px; user-select: none; }
+.d-mark { color: #6b7280; text-align: center; user-select: none; }
+.d-text { padding-right: 12px; }
+.d-add { background: #ecfdf5; } .d-add .d-text { color: #065f46; }
+.d-del { background: #fef2f2; } .d-del .d-text { color: #991b1b; }
+.d-skip { color: #6b7280; text-align: center; padding: 4px 0; background: #f9fafb;
+          border-top: 1px dashed #e5e7eb; border-bottom: 1px dashed #e5e7eb;
+          font: 12px system-ui, sans-serif; }
 </style>
 </head>
 <body>
@@ -1053,14 +1066,26 @@ function view_dashboard(): never
         $versions = list_versions_raw(versions_dir($f));
         $vcount = count($versions);
 
-        $vrows = '';
-        foreach ($versions as $v) {
+        $fid = 'cmp-' . substr(md5($f), 0, 8);
+        $vrows = <<<HTML
+<tr>
+  <td><input type="radio" name="a" value="current" form="{$fid}" title="что было"></td>
+  <td><input type="radio" name="b" value="current" form="{$fid}" checked title="что стало"></td>
+  <td><strong>Текущий файл</strong></td>
+  <td class="muted">{$size} Б</td>
+  <td></td>
+</tr>
+HTML;
+        foreach ($versions as $i => $v) {
             $ve = e($v);
             $vd = e(version_date($v));
             $vsize = number_format((float)filesize(versions_dir($f) . '/' . $v), 0, '', ' ');
+            $ca = $i === 0 ? ' checked' : '';
             $vrows .= <<<HTML
 <tr>
-  <td>{$vd}</td>
+  <td><input type="radio" name="a" value="{$ve}" form="{$fid}"{$ca} title="что было"></td>
+  <td><input type="radio" name="b" value="{$ve}" form="{$fid}" title="что стало"></td>
+  <td><a href="{$self}?action=diff&file={$fu}&a={$ve}&b=current" title="Сравнить эту версию с текущим файлом">{$vd}</a></td>
   <td class="muted">{$vsize} Б</td>
   <td style="text-align:right; white-space:nowrap">
     <a class="btn btn-sm" href="{$self}?action=preview&file={$fu}&ver={$ve}" target="_blank">Просмотр</a>
@@ -1077,7 +1102,12 @@ HTML;
         }
         $vblock = $vcount === 0
             ? '<p class="muted" style="margin:10px 0 0">Версий пока нет — они появляются при каждом сохранении.</p>'
-            : '<table><tr><th>Дата</th><th>Размер</th><th></th></tr>' . $vrows . '</table>';
+            : '<table><tr><th>было</th><th>стало</th><th>Версия <span style="font-weight:400">(клик — сравнить с текущим)</span></th><th>Размер</th><th></th></tr>'
+              . $vrows . '</table>'
+              . '<form id="' . $fid . '" method="get" action="' . $self . '" style="margin-top:10px">'
+              . '<input type="hidden" name="action" value="diff">'
+              . '<input type="hidden" name="file" value="' . $fe . '">'
+              . '<button class="btn btn-sm" type="submit">🔀 Сравнить: было → стало</button></form>';
         $open = ($openFor === $f && $vcount > 0) ? ' open' : '';
 
         $cards .= <<<HTML
@@ -1177,6 +1207,209 @@ HTML;
     header('X-Robots-Tag: noindex');
     echo $html;
     exit;
+}
+
+/* ============================== Сравнение версий ============================== */
+
+/** Возвращает [текст, подпись] для стороны сравнения: имя версии или current. */
+function diff_side(string $file, string $ver): array
+{
+    if ($ver === '' || $ver === 'current') {
+        return [(string)file_get_contents(BASE_DIR . '/' . $file), 'текущий файл'];
+    }
+    $vpath = version_path($file, $ver, false);
+    return [(string)file_get_contents($vpath), 'версия от ' . version_date($ver)];
+}
+
+/** Построчный diff. Возвращает список операций ['='|'-'|'+', строка]. */
+function diff_lines(string $old, string $new): array
+{
+    $a = explode("\n", $old);
+    $b = explode("\n", $new);
+    $na = count($a);
+    $nb = count($b);
+
+    // общий префикс и суффикс не участвуют в LCS
+    $start = 0;
+    while ($start < $na && $start < $nb && $a[$start] === $b[$start]) {
+        $start++;
+    }
+    $endA = $na;
+    $endB = $nb;
+    while ($endA > $start && $endB > $start && $a[$endA - 1] === $b[$endB - 1]) {
+        $endA--;
+        $endB--;
+    }
+
+    $ops = [];
+    for ($i = 0; $i < $start; $i++) {
+        $ops[] = ['=', $a[$i]];
+    }
+
+    $ma = $endA - $start;
+    $mb = $endB - $start;
+    if ($ma > 0 && $mb > 0 && $ma * $mb <= 2_000_000) {
+        $ops = array_merge($ops, lcs_ops(array_slice($a, $start, $ma), array_slice($b, $start, $mb)));
+    } else {
+        // слишком большая или тривиальная середина — показываем как замену блока
+        for ($i = $start; $i < $endA; $i++) {
+            $ops[] = ['-', $a[$i]];
+        }
+        for ($j = $start; $j < $endB; $j++) {
+            $ops[] = ['+', $b[$j]];
+        }
+    }
+
+    for ($i = $endA; $i < $na; $i++) {
+        $ops[] = ['=', $a[$i]];
+    }
+    return $ops;
+}
+
+/** LCS-диф двух списков строк (классическое ДП с обратным проходом). */
+function lcs_ops(array $a, array $b): array
+{
+    $n = count($a);
+    $m = count($b);
+    $w = $m + 1;
+    $dp = new SplFixedArray(($n + 1) * $w); // null трактуем как 0
+
+    for ($i = $n - 1; $i >= 0; $i--) {
+        $ai = $a[$i];
+        for ($j = $m - 1; $j >= 0; $j--) {
+            if ($ai === $b[$j]) {
+                $dp[$i * $w + $j] = ($dp[($i + 1) * $w + $j + 1] ?? 0) + 1;
+            } else {
+                $x = $dp[($i + 1) * $w + $j] ?? 0;
+                $y = $dp[$i * $w + $j + 1] ?? 0;
+                $dp[$i * $w + $j] = $x >= $y ? $x : $y;
+            }
+        }
+    }
+
+    $ops = [];
+    $i = 0;
+    $j = 0;
+    while ($i < $n && $j < $m) {
+        if ($a[$i] === $b[$j]) {
+            $ops[] = ['=', $a[$i]];
+            $i++;
+            $j++;
+        } elseif (($dp[($i + 1) * $w + $j] ?? 0) >= ($dp[$i * $w + $j + 1] ?? 0)) {
+            $ops[] = ['-', $a[$i]];
+            $i++;
+        } else {
+            $ops[] = ['+', $b[$j]];
+            $j++;
+        }
+    }
+    for (; $i < $n; $i++) {
+        $ops[] = ['-', $a[$i]];
+    }
+    for (; $j < $m; $j++) {
+        $ops[] = ['+', $b[$j]];
+    }
+    return $ops;
+}
+
+/** HTML-рендер диффа: 3 строки контекста, длинные совпадения свёрнуты. */
+function render_diff_html(array $ops): string
+{
+    $rows = []; // [тип, № в старом, № в новом, строка]
+    $o = 1;
+    $n = 1;
+    foreach ($ops as [$t, $line]) {
+        if ($t === '=') {
+            $rows[] = ['=', $o++, $n++, $line];
+        } elseif ($t === '-') {
+            $rows[] = ['-', $o++, null, $line];
+        } else {
+            $rows[] = ['+', null, $n++, $line];
+        }
+    }
+
+    $ctx = 3;
+    $total = count($rows);
+    $show = array_fill(0, $total, false);
+    foreach ($rows as $i => $r) {
+        if ($r[0] !== '=') {
+            for ($k = max(0, $i - $ctx), $kEnd = min($total - 1, $i + $ctx); $k <= $kEnd; $k++) {
+                $show[$k] = true;
+            }
+        }
+    }
+
+    $html = '';
+    $skipped = 0;
+    foreach ($rows as $i => [$t, $on, $nn, $line]) {
+        if (!$show[$i]) {
+            $skipped++;
+            continue;
+        }
+        if ($skipped > 0) {
+            $html .= '<div class="d-skip">⋯ пропущено одинаковых строк: ' . $skipped . '</div>';
+            $skipped = 0;
+        }
+        $cls = $t === '-' ? 'd-del' : ($t === '+' ? 'd-add' : 'd-ctx');
+        $html .= '<div class="d-line ' . $cls . '"><span class="d-no">' . ($on ?? '')
+            . '</span><span class="d-no">' . ($nn ?? '')
+            . '</span><span class="d-mark">' . ($t === '=' ? '' : $t)
+            . '</span><span class="d-text">' . e($line) . '</span></div>';
+    }
+    if ($skipped > 0) {
+        $html .= '<div class="d-skip">⋯ пропущено одинаковых строк: ' . $skipped . '</div>';
+    }
+    return $html;
+}
+
+function view_diff(): never
+{
+    $file = (string)($_GET['file'] ?? '');
+    resolve_file($file, false);
+    $a = (string)($_GET['a'] ?? 'current');
+    $b = (string)($_GET['b'] ?? 'current');
+    [$oldText, $labelA] = diff_side($file, $a);
+    [$newText, $labelB] = diff_side($file, $b);
+
+    $identical = $oldText === $newText;
+    $ops = $identical ? [] : diff_lines($oldText, $newText);
+    $add = 0;
+    $del = 0;
+    foreach ($ops as [$t]) {
+        if ($t === '+') $add++;
+        elseif ($t === '-') $del++;
+    }
+    $diffHtml = $identical
+        ? '<p class="muted" style="padding:14px 18px;margin:0">Содержимое идентично — различий нет.</p>'
+        : render_diff_html($ops);
+
+    $fe = e($file);
+    $fu = e(rawurlencode($file));
+    $self = e(SELF_URL);
+    $la = e($labelA);
+    $lb = e($labelB);
+    $swap = e(SELF_URL . '?action=diff&file=' . rawurlencode($file)
+        . '&a=' . rawurlencode($b === '' ? 'current' : $b)
+        . '&b=' . rawurlencode($a === '' ? 'current' : $a));
+
+    layout('Сравнение: ' . $file, <<<HTML
+<div class="topbar">
+  <h1 style="margin:0">Сравнение: {$fe}</h1>
+  <a class="btn btn-sm" href="{$self}?versions={$fu}">← К версиям</a>
+</div>
+<div class="card" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
+  <span>
+    <span style="background:#fef2f2;color:#991b1b;padding:2px 10px;border-radius:6px">{$la}</span>
+    →
+    <span style="background:#ecfdf5;color:#065f46;padding:2px 10px;border-radius:6px">{$lb}</span>
+  </span>
+  <span class="muted">добавлено: <b style="color:#065f46">+{$add}</b> · удалено: <b style="color:#991b1b">−{$del}</b></span>
+  <a class="btn btn-sm" href="{$swap}">⇄ Поменять местами</a>
+</div>
+<div class="d-wrap">
+{$diffHtml}
+</div>
+HTML);
 }
 
 function view_markup(): never
