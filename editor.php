@@ -1,0 +1,1085 @@
+<?php
+/**
+ * editor.php — мини-редактор лендингов.
+ *
+ * Кладётся рядом с HTML-файлами. Элементы с атрибутом `editable` можно
+ * редактировать прямо на странице (текст, картинки, ссылки). Каждое
+ * сохранение создаёт версию, любую версию можно посмотреть и откатить.
+ *
+ * Вход по одному паролю (задаётся при первом открытии editor.php).
+ * Служебные данные: lp-data/ (конфиг + версии), uploads/ (картинки).
+ *
+ * Требования: PHP 8.0+.
+ */
+declare(strict_types=1);
+
+const MAX_VERSIONS     = 50;               // сколько версий хранить на файл
+const MIN_PASS_LEN     = 8;
+const LOCK_AFTER       = 5;                // неудачных попыток входа до блокировки
+const LOCK_SECONDS     = 60;               // длительность блокировки
+const UPLOAD_MAX_BYTES = 10 * 1024 * 1024; // лимит загружаемой картинки
+
+define('BASE_DIR', __DIR__);
+define('DATA_DIR', BASE_DIR . '/lp-data');
+define('VERS_DIR', DATA_DIR . '/versions');
+define('UPLOADS_DIR', BASE_DIR . '/uploads');
+define('CONFIG_FILE', DATA_DIR . '/config.json');
+define('THROTTLE_FILE', DATA_DIR . '/login-throttle.json');
+define('SELF_URL', basename(__FILE__));
+
+error_reporting(E_ALL);
+ini_set('display_errors', '0');
+
+session_name('LPEDITOR');
+session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'path' => '/']);
+session_start();
+
+ensure_dirs();
+route();
+exit;
+
+/* ============================== Роутинг ============================== */
+
+function route(): void
+{
+    $action = (string)($_POST['action'] ?? $_GET['action'] ?? '');
+
+    // Первый запуск: пароль ещё не задан
+    if (!is_file(CONFIG_FILE)) {
+        if ($action === 'setup' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            do_setup();
+        }
+        view_setup();
+        return;
+    }
+
+    switch ($action) {
+        case 'login':
+            if ($_SERVER['REQUEST_METHOD'] === 'POST') do_login();
+            view_login();
+            return;
+        case 'logout':
+            require_auth_page();
+            check_csrf_page();
+            session_destroy();
+            redirect(SELF_URL);
+    }
+
+    if (!is_authed()) {
+        // Для AJAX отвечаем JSON-ошибкой, для страниц — форма входа
+        if (in_array($action, ['save', 'upload'], true)) {
+            json_out(['ok' => false, 'error' => 'Сессия истекла. Войдите заново.'], 401);
+        }
+        view_login();
+        return;
+    }
+
+    switch ($action) {
+        case 'edit':     view_edit();   return;
+        case 'save':     do_save();     return;
+        case 'upload':   do_upload();   return;
+        case 'restore':  do_restore();  return;
+        case 'preview':  view_preview();return;
+        case 'passwd':   do_passwd();   return;
+        default:         view_dashboard(); return;
+    }
+}
+
+/* ============================== Хелперы ============================== */
+
+function e(string $s): string
+{
+    return htmlspecialchars($s, ENT_QUOTES, 'UTF-8');
+}
+
+function redirect(string $url): never
+{
+    header('Location: ' . $url);
+    exit;
+}
+
+function json_out(array $data, int $code = 200): never
+{
+    http_response_code($code);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+function page_fail(string $msg, int $code = 400): never
+{
+    http_response_code($code);
+    header('Content-Type: text/html; charset=utf-8');
+    echo '<meta charset="utf-8"><p>' . e($msg) . '</p><p><a href="' . e(SELF_URL) . '">← Назад</a></p>';
+    exit;
+}
+
+function ensure_dirs(): void
+{
+    foreach ([DATA_DIR, VERS_DIR, UPLOADS_DIR] as $dir) {
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0775, true);
+        }
+    }
+    // Закрываем lp-data от прямого доступа (Apache); для nginx — см. README
+    $ht = DATA_DIR . '/.htaccess';
+    if (!is_file($ht)) {
+        @file_put_contents($ht, "Require all denied\n");
+    }
+}
+
+function load_config(): array
+{
+    $cfg = json_decode((string)@file_get_contents(CONFIG_FILE), true);
+    return is_array($cfg) ? $cfg : [];
+}
+
+function save_config(array $cfg): void
+{
+    atomic_write(CONFIG_FILE, json_encode($cfg, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+}
+
+function atomic_write(string $path, string $content): bool
+{
+    $tmp = $path . '.tmp.' . bin2hex(random_bytes(3));
+    if (@file_put_contents($tmp, $content, LOCK_EX) === false) {
+        return false;
+    }
+    if (!@rename($tmp, $path)) {
+        @unlink($tmp);
+        return false;
+    }
+    return true;
+}
+
+function is_authed(): bool
+{
+    return !empty($_SESSION['lp_auth']);
+}
+
+function require_auth_page(): void
+{
+    if (!is_authed()) {
+        view_login();
+    }
+}
+
+function csrf_token(): string
+{
+    if (empty($_SESSION['csrf'])) {
+        $_SESSION['csrf'] = bin2hex(random_bytes(16));
+    }
+    return $_SESSION['csrf'];
+}
+
+function csrf_ok(): bool
+{
+    $t = (string)($_POST['csrf'] ?? '');
+    return $t !== '' && hash_equals(csrf_token(), $t);
+}
+
+function check_csrf_page(): void
+{
+    if (!csrf_ok()) {
+        page_fail('Недействительный CSRF-токен. Обновите страницу и повторите.', 403);
+    }
+}
+
+function check_csrf_json(): void
+{
+    if (!csrf_ok()) {
+        json_out(['ok' => false, 'error' => 'Недействительный CSRF-токен. Обновите страницу.'], 403);
+    }
+}
+
+/** Проверяет имя редактируемого файла и возвращает полный путь. */
+function resolve_file(string $name, bool $json): string
+{
+    $fail = function (string $msg) use ($json): never {
+        $json ? json_out(['ok' => false, 'error' => $msg], 400) : page_fail($msg);
+    };
+    if ($name === '' || $name !== basename($name) || str_contains($name, "\0")) {
+        $fail('Некорректное имя файла.');
+    }
+    if (!preg_match('/\.html?$/i', $name)) {
+        $fail('Редактировать можно только .html/.htm файлы.');
+    }
+    $path = BASE_DIR . '/' . $name;
+    if (!is_file($path)) {
+        $fail('Файл не найден: ' . $name);
+    }
+    return $path;
+}
+
+function list_html_files(): array
+{
+    $files = [];
+    foreach (scandir(BASE_DIR) ?: [] as $f) {
+        if (preg_match('/\.html?$/i', $f) && is_file(BASE_DIR . '/' . $f)) {
+            $files[] = $f;
+        }
+    }
+    sort($files, SORT_NATURAL | SORT_FLAG_CASE);
+    return $files;
+}
+
+/* ============================== Версии ============================== */
+
+function versions_dir(string $file): string
+{
+    return VERS_DIR . '/' . $file;
+}
+
+/** Снимает копию текущего состояния файла в хранилище версий. */
+function snapshot(string $file): void
+{
+    $dir = versions_dir($file);
+    if (!is_dir($dir)) {
+        mkdir($dir, 0775, true);
+    }
+    $name = date('Ymd_His') . '_' . bin2hex(random_bytes(2)) . '.html';
+    copy(BASE_DIR . '/' . $file, $dir . '/' . $name);
+    prune_versions($dir);
+}
+
+function prune_versions(string $dir): void
+{
+    $list = list_versions_raw($dir);
+    foreach (array_slice($list, MAX_VERSIONS) as $old) {
+        @unlink($dir . '/' . $old);
+    }
+}
+
+/** Имена файлов версий, новые сначала. */
+function list_versions_raw(string $dir): array
+{
+    if (!is_dir($dir)) {
+        return [];
+    }
+    $list = array_values(array_filter(
+        scandir($dir) ?: [],
+        fn($f) => preg_match('/^\d{8}_\d{6}_[0-9a-f]+\.html$/', $f)
+    ));
+    rsort($list);
+    return $list;
+}
+
+function version_path(string $file, string $ver, bool $json): string
+{
+    $fail = function (string $msg) use ($json): never {
+        $json ? json_out(['ok' => false, 'error' => $msg], 400) : page_fail($msg);
+    };
+    if (!preg_match('/^\d{8}_\d{6}_[0-9a-f]+\.html$/', $ver)) {
+        $fail('Некорректное имя версии.');
+    }
+    $path = versions_dir($file) . '/' . $ver;
+    if (!is_file($path)) {
+        $fail('Версия не найдена.');
+    }
+    return $path;
+}
+
+function version_date(string $ver): string
+{
+    $dt = DateTime::createFromFormat('Ymd_His', substr($ver, 0, 15));
+    return $dt ? $dt->format('d.m.Y H:i:s') : $ver;
+}
+
+/* ========================= Патчинг HTML ========================= */
+/*
+ * Клиент присылает упорядоченный список правок для editable-элементов
+ * ВЕРХНЕГО УРОВНЯ (не вложенных в другой editable): innerHTML и/или
+ * атрибуты src/href. Сервер находит те же элементы в исходном файле
+ * (в том же порядке) и заменяет только их содержимое — остальная
+ * разметка файла остаётся байт-в-байт нетронутой.
+ */
+
+function patch_html(string $src, array $edits): array
+{
+    $void = array_flip(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+                        'link', 'meta', 'param', 'source', 'track', 'wbr']);
+    $tagRe = '/<([a-zA-Z][a-zA-Z0-9-]*)((?:"[^"]*"|\'[^\']*\'|[^>"\'])*)>/';
+    $out = $src;
+    $offset = 0;
+    $idx = 0;
+
+    while (preg_match($tagRe, $out, $m, PREG_OFFSET_CAPTURE, $offset)) {
+        $full = $m[0][0];
+        $pos = (int)$m[0][1];
+        $tag = strtolower($m[1][0]);
+        $attrs = $m[2][0];
+        $afterOpen = $pos + strlen($full);
+
+        // Содержимое <script>/<style> не сканируем — там не бывает editable-элементов
+        if ($tag === 'script' || $tag === 'style') {
+            $close = stripos($out, '</' . $tag, $afterOpen);
+            $offset = $close === false ? $afterOpen : $close + 1;
+            continue;
+        }
+
+        if (!preg_match('/(?:^|\s)editable(?=[\s=\/]|$)/i', $attrs)) {
+            $offset = $afterOpen;
+            continue;
+        }
+
+        if (!array_key_exists($idx, $edits)) {
+            return ['ok' => false, 'error' => 'Структура страницы изменилась: на диске больше editable-элементов, чем в редакторе. Перезагрузите страницу редактора.'];
+        }
+        $edit = $edits[$idx];
+        $idx++;
+
+        // 1) Атрибуты открывающего тега (разрешены только src и href)
+        if (!empty($edit['attrs'])) {
+            $newTag = $full;
+            foreach (['src', 'href'] as $a) {
+                if (array_key_exists($a, $edit['attrs'])) {
+                    $newTag = set_attr_in_tag($newTag, $a, (string)$edit['attrs'][$a]);
+                }
+            }
+            if ($newTag !== $full) {
+                $out = substr_replace($out, $newTag, $pos, strlen($full));
+                $afterOpen = $pos + strlen($newTag);
+            }
+        }
+
+        if (isset($void[$tag])) {
+            $offset = $afterOpen;
+            continue;
+        }
+
+        // 2) innerHTML — от конца открывающего тега до парного закрывающего
+        $closing = find_closing_tag($out, $tag, $afterOpen);
+        if ($closing === null) {
+            return ['ok' => false, 'error' => "Не найден закрывающий тег </{$tag}> для editable-элемента №{$idx}. Все editable-элементы должны иметь явный закрывающий тег."];
+        }
+        [$closeStart, $closeEnd] = $closing;
+        if (array_key_exists('inner', $edit)) {
+            $out = substr_replace($out, $edit['inner'], $afterOpen, $closeStart - $afterOpen);
+            $offset = $afterOpen + strlen($edit['inner']) + ($closeEnd - $closeStart);
+        } else {
+            $offset = $closeEnd;
+        }
+    }
+
+    if ($idx !== count($edits)) {
+        return ['ok' => false, 'error' => 'Структура страницы изменилась: в редакторе больше editable-элементов, чем на диске. Перезагрузите страницу редактора.'];
+    }
+    return ['ok' => true, 'html' => $out];
+}
+
+/** Ищет парный закрывающий тег с учётом вложенных одноимённых. Возвращает [начало, конец]. */
+function find_closing_tag(string $s, string $tag, int $from): ?array
+{
+    $len = strlen($s);
+    $tl = strlen($tag);
+    $depth = 1;
+    $pos = $from;
+
+    while ($pos < $len) {
+        $close = stripos($s, '</' . $tag, $pos);
+        if ($close === false) {
+            return null;
+        }
+        $open = stripos($s, '<' . $tag, $pos);
+
+        if ($open !== false && $open < $close) {
+            $ch = $s[$open + 1 + $tl] ?? '';
+            if ($ch === '>' || $ch === '/' || ctype_space($ch)) {
+                $depth++;
+            }
+            $pos = $open + 1;
+            continue;
+        }
+
+        $ch = $s[$close + 2 + $tl] ?? '';
+        if ($ch === '>' || ctype_space($ch)) {
+            $depth--;
+            if ($depth === 0) {
+                $gt = strpos($s, '>', $close);
+                return $gt === false ? null : [$close, $gt + 1];
+            }
+        }
+        $pos = $close + 1;
+    }
+    return null;
+}
+
+/** Заменяет (или добавляет) атрибут в строке открывающего тега. */
+function set_attr_in_tag(string $tag, string $name, string $value): string
+{
+    $esc = htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
+    $re = '/(\s' . preg_quote($name, '/') . '\s*=\s*)("[^"]*"|\'[^\']*\'|[^\s>]*)/i';
+    if (preg_match($re, $tag)) {
+        return (string)preg_replace_callback(
+            $re,
+            fn(array $m): string => $m[1] . '"' . $esc . '"',
+            $tag,
+            1
+        );
+    }
+    if (substr($tag, -2) === '/>') {
+        return substr($tag, 0, -2) . ' ' . $name . '="' . $esc . '" />';
+    }
+    return substr($tag, 0, -1) . ' ' . $name . '="' . $esc . '">';
+}
+
+/* ============================== Экшены ============================== */
+
+function do_setup(): never
+{
+    $p1 = (string)($_POST['pass1'] ?? '');
+    $p2 = (string)($_POST['pass2'] ?? '');
+    if (mb_strlen($p1) < MIN_PASS_LEN) {
+        view_setup('Пароль должен быть не короче ' . MIN_PASS_LEN . ' символов.');
+    }
+    if ($p1 !== $p2) {
+        view_setup('Пароли не совпадают.');
+    }
+    save_config([
+        'password_hash' => password_hash($p1, PASSWORD_DEFAULT),
+        'created'       => date('c'),
+    ]);
+    session_regenerate_id(true);
+    $_SESSION['lp_auth'] = true;
+    redirect(SELF_URL);
+}
+
+function throttle_check(): ?string
+{
+    if (!is_file(THROTTLE_FILE)) {
+        return null;
+    }
+    $d = json_decode((string)file_get_contents(THROTTLE_FILE), true) ?: [];
+    if (($d['fails'] ?? 0) >= LOCK_AFTER && time() < ($d['ts'] ?? 0) + LOCK_SECONDS) {
+        return 'Слишком много неудачных попыток. Подождите минуту и попробуйте снова.';
+    }
+    return null;
+}
+
+function throttle_fail(): void
+{
+    $d = json_decode((string)@file_get_contents(THROTTLE_FILE), true) ?: [];
+    $fails = (time() < ($d['ts'] ?? 0) + LOCK_SECONDS) ? ($d['fails'] ?? 0) + 1 : 1;
+    @file_put_contents(THROTTLE_FILE, json_encode(['fails' => $fails, 'ts' => time()]), LOCK_EX);
+}
+
+function do_login(): never
+{
+    if ($msg = throttle_check()) {
+        view_login($msg);
+    }
+    $cfg = load_config();
+    $pass = (string)($_POST['password'] ?? '');
+    if ($pass === '' || !password_verify($pass, (string)($cfg['password_hash'] ?? ''))) {
+        throttle_fail();
+        usleep(500_000);
+        view_login('Неверный пароль.');
+    }
+    @unlink(THROTTLE_FILE);
+    session_regenerate_id(true);
+    $_SESSION['lp_auth'] = true;
+    redirect(SELF_URL);
+}
+
+function do_passwd(): never
+{
+    check_csrf_page();
+    $cfg = load_config();
+    $old = (string)($_POST['old'] ?? '');
+    $p1 = (string)($_POST['pass1'] ?? '');
+    $p2 = (string)($_POST['pass2'] ?? '');
+    if (!password_verify($old, (string)($cfg['password_hash'] ?? ''))) {
+        redirect(SELF_URL . '?err=' . rawurlencode('Текущий пароль указан неверно.'));
+    }
+    if (mb_strlen($p1) < MIN_PASS_LEN) {
+        redirect(SELF_URL . '?err=' . rawurlencode('Новый пароль должен быть не короче ' . MIN_PASS_LEN . ' символов.'));
+    }
+    if ($p1 !== $p2) {
+        redirect(SELF_URL . '?err=' . rawurlencode('Новые пароли не совпадают.'));
+    }
+    $cfg['password_hash'] = password_hash($p1, PASSWORD_DEFAULT);
+    save_config($cfg);
+    redirect(SELF_URL . '?msg=passwd');
+}
+
+function do_save(): never
+{
+    check_csrf_json();
+    $file = (string)($_POST['file'] ?? '');
+    $path = resolve_file($file, true);
+
+    $edits = json_decode((string)($_POST['edits'] ?? ''), true);
+    if (!is_array($edits)) {
+        json_out(['ok' => false, 'error' => 'Некорректные данные правок.'], 400);
+    }
+    $norm = [];
+    foreach ($edits as $e) {
+        if (!is_array($e)) {
+            json_out(['ok' => false, 'error' => 'Некорректные данные правок.'], 400);
+        }
+        $n = [];
+        if (isset($e['inner']) && is_string($e['inner'])) {
+            $n['inner'] = $e['inner'];
+        }
+        foreach (['src', 'href'] as $a) {
+            if (isset($e['attrs'][$a]) && is_string($e['attrs'][$a])) {
+                $n['attrs'][$a] = $e['attrs'][$a];
+            }
+        }
+        $norm[] = $n;
+    }
+
+    // Защита от перезаписи чужих правок: файл не должен был измениться с момента открытия
+    clearstatcache(true, $path);
+    $clientMtime = (string)($_POST['mtime'] ?? '');
+    if ($clientMtime !== '' && $clientMtime !== (string)filemtime($path)) {
+        json_out(['ok' => false, 'error' => 'Файл был изменён вне этого редактора. Перезагрузите страницу редактора, чтобы не затереть чужие правки.'], 409);
+    }
+
+    $src = (string)file_get_contents($path);
+    $res = patch_html($src, $norm);
+    if (!$res['ok']) {
+        json_out(['ok' => false, 'error' => $res['error']], 422);
+    }
+
+    $changed = $res['html'] !== $src;
+    if ($changed) {
+        snapshot($file);
+        if (!atomic_write($path, $res['html'])) {
+            json_out(['ok' => false, 'error' => 'Не удалось записать файл. Проверьте права на директорию.'], 500);
+        }
+    }
+    clearstatcache(true, $path);
+    json_out(['ok' => true, 'changed' => $changed, 'mtime' => (string)filemtime($path)]);
+}
+
+function do_upload(): never
+{
+    check_csrf_json();
+    if (!isset($_FILES['image']) || !is_array($_FILES['image'])) {
+        json_out(['ok' => false, 'error' => 'Файл не получен.'], 400);
+    }
+    $f = $_FILES['image'];
+    if (($f['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+        json_out(['ok' => false, 'error' => 'Ошибка загрузки (код ' . (int)$f['error'] . ').'], 400);
+    }
+    if ((int)$f['size'] > UPLOAD_MAX_BYTES) {
+        json_out(['ok' => false, 'error' => 'Файл больше ' . (UPLOAD_MAX_BYTES >> 20) . ' МБ.'], 400);
+    }
+
+    $mimeToExt = [
+        'image/jpeg' => 'jpg',
+        'image/png'  => 'png',
+        'image/gif'  => 'gif',
+        'image/webp' => 'webp',
+        'image/avif' => 'avif',
+    ];
+    $finfo = new finfo(FILEINFO_MIME_TYPE);
+    $mime = (string)$finfo->file($f['tmp_name']);
+    if (!isset($mimeToExt[$mime])) {
+        json_out(['ok' => false, 'error' => 'Разрешены только изображения: JPEG, PNG, GIF, WebP, AVIF.'], 400);
+    }
+
+    $name = 'img_' . date('Ymd_His') . '_' . bin2hex(random_bytes(4)) . '.' . $mimeToExt[$mime];
+    if (!move_uploaded_file($f['tmp_name'], UPLOADS_DIR . '/' . $name)) {
+        json_out(['ok' => false, 'error' => 'Не удалось сохранить файл. Проверьте права на uploads/.'], 500);
+    }
+    // Относительный URL: editor.php и html-файлы лежат в одной директории
+    json_out(['ok' => true, 'url' => 'uploads/' . $name]);
+}
+
+function do_restore(): never
+{
+    check_csrf_page();
+    $file = (string)($_POST['file'] ?? '');
+    resolve_file($file, false);
+    $ver = (string)($_POST['ver'] ?? '');
+    $vpath = version_path($file, $ver, false);
+
+    snapshot($file); // текущее состояние тоже сохраняем перед откатом
+    if (!atomic_write(BASE_DIR . '/' . $file, (string)file_get_contents($vpath))) {
+        page_fail('Не удалось записать файл при откате.', 500);
+    }
+    redirect(SELF_URL . '?versions=' . rawurlencode($file) . '&msg=restored');
+}
+
+/* ============================== Страницы ============================== */
+
+function layout(string $title, string $body): never
+{
+    $t = e($title);
+    header('Content-Type: text/html; charset=utf-8');
+    header('X-Robots-Tag: noindex');
+    echo <<<HTML
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{$t}</title>
+<style>
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #f3f4f6; color: #111827;
+       font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+.wrap { max-width: 720px; margin: 0 auto; padding: 32px 16px 64px; }
+h1 { font-size: 22px; margin: 0 0 20px; }
+h1 small { font-weight: 400; color: #6b7280; font-size: 14px; margin-left: 8px; }
+.card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px;
+        padding: 20px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
+.file-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.file-name { font-weight: 600; font-size: 16px; flex: 1 1 auto; min-width: 140px; }
+.file-meta { color: #6b7280; font-size: 13px; }
+.btn { display: inline-block; padding: 8px 14px; border-radius: 8px; border: 1px solid #d1d5db;
+       background: #fff; color: #111827; text-decoration: none; font-size: 14px; cursor: pointer; }
+.btn:hover { background: #f9fafb; }
+.btn-primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+.btn-primary:hover { background: #1d4ed8; }
+.btn-danger { color: #b91c1c; border-color: #fca5a5; }
+.btn-danger:hover { background: #fef2f2; }
+.btn-sm { padding: 4px 10px; font-size: 13px; }
+details { margin-top: 14px; }
+summary { cursor: pointer; color: #2563eb; font-size: 14px; user-select: none; }
+table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 14px; }
+td, th { padding: 7px 8px; border-bottom: 1px solid #f3f4f6; text-align: left; }
+th { color: #6b7280; font-weight: 500; font-size: 13px; }
+td form { display: inline; }
+input[type=password], input[type=text] { width: 100%; padding: 9px 12px; border: 1px solid #d1d5db;
+       border-radius: 8px; font-size: 15px; margin: 4px 0 12px; }
+label { font-size: 14px; color: #374151; }
+.msg { padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; font-size: 14px;
+       background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; }
+.msg-err { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+.muted { color: #6b7280; font-size: 13px; }
+.topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+.topbar form { margin: 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+{$body}
+</div>
+</body>
+</html>
+HTML;
+    exit;
+}
+
+function view_setup(string $error = ''): never
+{
+    $err = $error !== '' ? '<div class="msg msg-err">' . e($error) . '</div>' : '';
+    $self = e(SELF_URL);
+    layout('Настройка редактора', <<<HTML
+<h1>Первый запуск редактора</h1>
+{$err}
+<div class="card">
+  <p>Задайте пароль для входа в режим редактирования (минимум 8 символов).</p>
+  <form method="post" action="{$self}">
+    <input type="hidden" name="action" value="setup">
+    <label>Пароль</label>
+    <input type="password" name="pass1" required autofocus>
+    <label>Пароль ещё раз</label>
+    <input type="password" name="pass2" required>
+    <button class="btn btn-primary" type="submit">Сохранить и войти</button>
+  </form>
+</div>
+<p class="muted">Пароль хранится в виде хеша в <code>lp-data/config.json</code>. Забыли пароль — удалите этот файл и задайте новый.</p>
+HTML);
+}
+
+function view_login(string $error = ''): never
+{
+    $err = $error !== '' ? '<div class="msg msg-err">' . e($error) . '</div>' : '';
+    $self = e(SELF_URL);
+    layout('Вход в редактор', <<<HTML
+<h1>Редактор лендинга</h1>
+{$err}
+<div class="card">
+  <form method="post" action="{$self}">
+    <input type="hidden" name="action" value="login">
+    <label>Пароль</label>
+    <input type="password" name="password" required autofocus>
+    <button class="btn btn-primary" type="submit">Войти</button>
+  </form>
+</div>
+HTML);
+}
+
+function view_dashboard(): never
+{
+    $self = e(SELF_URL);
+    $csrf = e(csrf_token());
+    $openFor = (string)($_GET['versions'] ?? '');
+
+    $flash = '';
+    $msgs = [
+        'restored' => 'Версия восстановлена. Текущее состояние перед откатом тоже сохранено в версиях.',
+        'passwd'   => 'Пароль изменён.',
+    ];
+    if (isset($_GET['msg'], $msgs[$_GET['msg']])) {
+        $flash = '<div class="msg">' . e($msgs[$_GET['msg']]) . '</div>';
+    }
+    if (!empty($_GET['err'])) {
+        $flash .= '<div class="msg msg-err">' . e((string)$_GET['err']) . '</div>';
+    }
+
+    $cards = '';
+    $files = list_html_files();
+    if (!$files) {
+        $cards = '<div class="card">В этой директории нет HTML-файлов. Положите лендинг рядом с <code>' . $self . '</code>.</div>';
+    }
+    foreach ($files as $f) {
+        $fe = e($f);
+        $fu = e(rawurlencode($f));
+        $size = number_format((float)filesize(BASE_DIR . '/' . $f), 0, '', ' ');
+        $mtime = date('d.m.Y H:i', (int)filemtime(BASE_DIR . '/' . $f));
+        $versions = list_versions_raw(versions_dir($f));
+        $vcount = count($versions);
+
+        $vrows = '';
+        foreach ($versions as $v) {
+            $ve = e($v);
+            $vd = e(version_date($v));
+            $vsize = number_format((float)filesize(versions_dir($f) . '/' . $v), 0, '', ' ');
+            $vrows .= <<<HTML
+<tr>
+  <td>{$vd}</td>
+  <td class="muted">{$vsize} Б</td>
+  <td style="text-align:right; white-space:nowrap">
+    <a class="btn btn-sm" href="{$self}?action=preview&file={$fu}&ver={$ve}" target="_blank">Просмотр</a>
+    <form method="post" action="{$self}" onsubmit="return confirm('Откатить {$fe} к версии от {$vd}?')">
+      <input type="hidden" name="action" value="restore">
+      <input type="hidden" name="csrf" value="{$csrf}">
+      <input type="hidden" name="file" value="{$fe}">
+      <input type="hidden" name="ver" value="{$ve}">
+      <button class="btn btn-sm btn-danger" type="submit">Восстановить</button>
+    </form>
+  </td>
+</tr>
+HTML;
+        }
+        $vblock = $vcount === 0
+            ? '<p class="muted" style="margin:10px 0 0">Версий пока нет — они появляются при каждом сохранении.</p>'
+            : '<table><tr><th>Дата</th><th>Размер</th><th></th></tr>' . $vrows . '</table>';
+        $open = ($openFor === $f && $vcount > 0) ? ' open' : '';
+
+        $cards .= <<<HTML
+<div class="card">
+  <div class="file-row">
+    <span class="file-name">{$fe}</span>
+    <span class="file-meta">{$size} Б · изменён {$mtime}</span>
+    <a class="btn" href="{$fe}" target="_blank">Открыть</a>
+    <a class="btn btn-primary" href="{$self}?action=edit&file={$fu}">Редактировать</a>
+  </div>
+  <details{$open}>
+    <summary>Версии ({$vcount})</summary>
+    {$vblock}
+  </details>
+</div>
+HTML;
+    }
+
+    layout('Редактор лендинга', <<<HTML
+<div class="topbar">
+  <h1 style="margin:0">Редактор лендинга <small>файлы в текущей директории</small></h1>
+  <form method="post" action="{$self}">
+    <input type="hidden" name="action" value="logout">
+    <input type="hidden" name="csrf" value="{$csrf}">
+    <button class="btn btn-sm" type="submit">Выйти</button>
+  </form>
+</div>
+{$flash}
+{$cards}
+<div class="card">
+  <details>
+    <summary>Сменить пароль</summary>
+    <form method="post" action="{$self}" style="margin-top:12px; max-width:320px">
+      <input type="hidden" name="action" value="passwd">
+      <input type="hidden" name="csrf" value="{$csrf}">
+      <label>Текущий пароль</label>
+      <input type="password" name="old" required>
+      <label>Новый пароль</label>
+      <input type="password" name="pass1" required>
+      <label>Новый пароль ещё раз</label>
+      <input type="password" name="pass2" required>
+      <button class="btn btn-primary" type="submit">Сменить</button>
+    </form>
+  </details>
+</div>
+<p class="muted">Чтобы сделать элемент редактируемым, добавьте ему атрибут <code>editable</code> в HTML:
+<code>&lt;h1 editable&gt;Заголовок&lt;/h1&gt;</code>, <code>&lt;img editable src="…"&gt;</code>.</p>
+HTML);
+}
+
+function view_edit(): never
+{
+    $file = (string)($_GET['file'] ?? '');
+    $path = resolve_file($file, false);
+
+    $html = (string)file_get_contents($path);
+    $inject = editor_inject($file, csrf_token(), (string)filemtime($path));
+    $p = strripos($html, '</body>');
+    $html = $p !== false ? substr_replace($html, $inject, $p, 0) : $html . $inject;
+
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: no-store');
+    header('X-Robots-Tag: noindex');
+    echo $html;
+    exit;
+}
+
+function view_preview(): never
+{
+    $file = (string)($_GET['file'] ?? '');
+    resolve_file($file, false);
+    $ver = (string)($_GET['ver'] ?? '');
+    $vpath = version_path($file, $ver, false);
+
+    $html = (string)file_get_contents($vpath);
+    $date = e(version_date($ver));
+    $back = e(SELF_URL . '?versions=' . rawurlencode($file));
+    $banner = <<<HTML
+<div style="position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:2147483647;
+background:#111827;color:#f9fafb;padding:10px 16px;border-radius:12px;
+font:14px system-ui,sans-serif;box-shadow:0 10px 30px rgba(0,0,0,.35);white-space:nowrap">
+Просмотр версии от {$date} &nbsp;·&nbsp; <a href="{$back}" style="color:#93c5fd">к списку версий</a>
+</div>
+HTML;
+    $p = strripos($html, '</body>');
+    $html = $p !== false ? substr_replace($html, $banner, $p, 0) : $html . $banner;
+
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: no-store');
+    header('X-Robots-Tag: noindex');
+    echo $html;
+    exit;
+}
+
+/* ===================== Клиентская часть редактора ===================== */
+
+function editor_inject(string $file, string $csrf, string $mtime): string
+{
+    $cfg = json_encode([
+        'file'        => $file,
+        'csrf'        => $csrf,
+        'mtime'       => $mtime,
+        'endpoint'    => SELF_URL,
+        'dashboard'   => SELF_URL,
+        'versionsUrl' => SELF_URL . '?versions=' . rawurlencode($file),
+    ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
+
+    $runtime = <<<'JS'
+(function () {
+  'use strict';
+  var CFG = window.__LP_CFG;
+  var dirty = false;
+  var saving = false;
+
+  /* ---- стили режима редактирования (не сохраняются в файл) ---- */
+  var style = document.createElement('style');
+  style.setAttribute('data-lp-editor', '');
+  style.textContent = [
+    '[editable]{outline:2px dashed rgba(37,99,235,.5);outline-offset:3px;min-height:1em;transition:outline-color .15s}',
+    '[editable]:hover{outline-color:rgba(37,99,235,.95)}',
+    '[editable]:focus{outline:2px solid #2563eb;outline-offset:3px}',
+    'img[editable]{cursor:pointer}',
+    'img[editable]:hover{filter:brightness(.8)}',
+    'body{padding-bottom:90px !important}',
+    '#lp-bar{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:2147483647;',
+    'display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:center;',
+    'background:#111827;color:#f9fafb;padding:10px 14px;border-radius:14px;',
+    'box-shadow:0 10px 30px rgba(0,0,0,.35);max-width:calc(100vw - 24px);',
+    "font:14px/1.4 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}",
+    '#lp-bar button,#lp-bar a{font:inherit;border:0;border-radius:9px;padding:7px 13px;cursor:pointer;',
+    'background:#374151;color:#f9fafb;text-decoration:none;white-space:nowrap}',
+    '#lp-bar button:hover,#lp-bar a:hover{background:#4b5563}',
+    '#lp-bar .lp-primary{background:#2563eb}',
+    '#lp-bar .lp-primary:hover{background:#1d4ed8}',
+    '#lp-status{opacity:.8;white-space:nowrap;margin-right:2px}'
+  ].join('');
+  document.head.appendChild(style);
+
+  /* ---- editable-элементы ---- */
+  var all = Array.prototype.slice.call(document.querySelectorAll('[editable]'));
+  // Верхнеуровневые (не вложенные в другой editable) — единица сохранения.
+  // Порядок совпадает с порядком открывающих тегов в исходном файле.
+  var top = all.filter(function (el) {
+    return !(el.parentElement && el.parentElement.closest('[editable]'));
+  });
+
+  all.forEach(function (el) {
+    if (el.tagName === 'IMG') {
+      el.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        pickImage(el);
+      });
+    } else {
+      el.setAttribute('contenteditable', 'true');
+      el.setAttribute('spellcheck', 'false');
+      el.addEventListener('input', markDirty);
+    }
+  });
+
+  /* В режиме редактирования переходы по ссылкам отключены */
+  document.addEventListener('click', function (ev) {
+    if (ev.target.closest('[data-lp-editor]')) return;
+    if (ev.target.closest('a')) ev.preventDefault();
+  }, true);
+
+  window.addEventListener('beforeunload', function (ev) {
+    if (dirty) { ev.preventDefault(); ev.returnValue = ''; }
+  });
+
+  document.addEventListener('keydown', function (ev) {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+      ev.preventDefault();
+      save();
+    }
+  });
+
+  /* ---- панель ---- */
+  var bar = document.createElement('div');
+  bar.id = 'lp-bar';
+  bar.setAttribute('data-lp-editor', '');
+
+  var status = document.createElement('span');
+  status.id = 'lp-status';
+  status.textContent = all.length
+    ? 'Режим редактирования · элементов: ' + all.length
+    : 'На странице нет элементов с атрибутом editable';
+  bar.appendChild(status);
+
+  function addBtn(label, onClick, primary) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    if (primary) b.className = 'lp-primary';
+    b.addEventListener('click', onClick);
+    bar.appendChild(b);
+    return b;
+  }
+  function addLink(label, href) {
+    var a = document.createElement('a');
+    a.textContent = label;
+    a.href = href;
+    bar.appendChild(a);
+    return a;
+  }
+
+  addBtn('💾 Сохранить', save, true);
+  addBtn('🔗 Ссылка', editLink);
+  addBtn('↩ Отменить всё', function () {
+    if (!dirty || confirm('Отменить все несохранённые изменения?')) {
+      dirty = false;
+      location.reload();
+    }
+  });
+  addLink('🕘 Версии', CFG.versionsUrl);
+  addLink('✔ Готово', CFG.dashboard);
+  document.body.appendChild(bar);
+
+  function setStatus(text) { status.textContent = text; }
+  function markDirty() { dirty = true; setStatus('Есть несохранённые изменения'); }
+
+  /* ---- правка ссылок ---- */
+  function editLink() {
+    var sel = document.getSelection();
+    var n = sel && sel.anchorNode;
+    if (n && n.nodeType === 3) n = n.parentElement;
+    var a = n && n.closest ? n.closest('a') : null;
+    if (!a || !a.closest('[editable]')) {
+      alert('Поставьте курсор в текст ссылки внутри редактируемого блока, затем нажмите «Ссылка».');
+      return;
+    }
+    var v = prompt('Адрес ссылки:', a.getAttribute('href') || '');
+    if (v === null) return;
+    a.setAttribute('href', v);
+    markDirty();
+    setStatus('Ссылка изменена (не забудьте сохранить)');
+  }
+
+  /* ---- замена изображений ---- */
+  function pickImage(img) {
+    var input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/jpeg,image/png,image/gif,image/webp,image/avif';
+    input.onchange = function () {
+      var f = input.files && input.files[0];
+      if (!f) return;
+      var fd = new FormData();
+      fd.append('action', 'upload');
+      fd.append('csrf', CFG.csrf);
+      fd.append('image', f);
+      setStatus('Загрузка изображения…');
+      fetch(CFG.endpoint, { method: 'POST', body: fd, credentials: 'same-origin' })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (!j.ok) throw new Error(j.error || 'Ошибка загрузки');
+          img.setAttribute('src', j.url);
+          markDirty();
+          setStatus('Изображение заменено (не забудьте сохранить)');
+        })
+        .catch(function (e2) {
+          setStatus('Ошибка загрузки');
+          alert(e2.message);
+        });
+    };
+    input.click();
+  }
+
+  /* ---- сбор правок и сохранение ---- */
+  function collectEdits() {
+    return top.map(function (el) {
+      if (el.tagName === 'IMG') {
+        return { attrs: { src: el.getAttribute('src') || '' } };
+      }
+      var clone = el.cloneNode(true);
+      clone.querySelectorAll('[data-lp-editor]').forEach(function (n) { n.remove(); });
+      clone.querySelectorAll('[contenteditable]').forEach(function (n) {
+        n.removeAttribute('contenteditable');
+        n.removeAttribute('spellcheck');
+      });
+      var entry = { inner: clone.innerHTML };
+      if (el.tagName === 'A') {
+        entry.attrs = { href: el.getAttribute('href') || '' };
+      }
+      return entry;
+    });
+  }
+
+  function save() {
+    if (saving) return;
+    saving = true;
+    setStatus('Сохранение…');
+    var body = new URLSearchParams();
+    body.set('action', 'save');
+    body.set('file', CFG.file);
+    body.set('csrf', CFG.csrf);
+    body.set('mtime', String(CFG.mtime));
+    body.set('edits', JSON.stringify(collectEdits()));
+    fetch(CFG.endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      body: body.toString(),
+      credentials: 'same-origin'
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) throw new Error(j.error || 'Не удалось сохранить');
+        dirty = false;
+        CFG.mtime = j.mtime;
+        setStatus(j.changed ? 'Сохранено ✓ (создана версия)' : 'Изменений нет — сохранять нечего');
+      })
+      .catch(function (e2) {
+        setStatus('Ошибка сохранения');
+        alert('Ошибка сохранения: ' + e2.message);
+      })
+      .finally(function () { saving = false; });
+  }
+})();
+JS;
+
+    return "\n<script data-lp-editor>\nwindow.__LP_CFG = {$cfg};\n{$runtime}\n</script>\n";
+}
