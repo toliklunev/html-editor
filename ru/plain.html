@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Неподготовленная страница</title>
+<style>
+  body { max-width: 640px; margin: 0 auto; padding: 32px 20px;
+         font: 17px/1.6 system-ui, sans-serif; color: #1c1917; }
+  h1 { font-size: 30px; }
+  img { max-width: 100%; border-radius: 10px; }
+  footer { margin-top: 48px; color: #78716c; }
+</style>
+</head>
+<body>
+<!-- ловушка для парсера: <p>этого абзаца не существует</p> -->
+<header>
+  <h1>Обычная страница без разметки</h1>
+  <p>Здесь нет ни одного атрибута editable. Нажмите «Разметить» в админке —
+     редактор сам предложит блоки, а вы скорректируете выбор кликами.</p>
+</header>
+<main>
+  <img alt="Иллюстрация"
+       src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='600' height='240'%3E%3Crect width='600' height='240' fill='%23e7e5e4'/%3E%3Ctext x='300' y='128' font-family='sans-serif' font-size='24' fill='%2378716c' text-anchor='middle'%3EПросто картинка%3C/text%3E%3C/svg%3E">
+  <h2>Что тут можно редактировать</h2>
+  <ul>
+    <li>Заголовки и абзацы</li>
+    <li>Пункты вот этого списка</li>
+  </ul>
+  <p>И даже абзац со <a href="#">ссылкой</a> внутри.</p>
+</main>
+<footer>
+  <small>© 2026, страница для демонстрации режима разметки</small>
+</footer>
+<script>
+  // ловушка для парсера: строка, похожая на тег
+  var snippet = "<li>поддельный пункт списка</li>";
+</script>
+</body>
+</html>

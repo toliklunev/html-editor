@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Морская пена — студия керамики</title>
+<style>
+  :root {
+    --accent: #0e7490;
+    --accent-dark: #155e75;
+    --ink: #1c1917;
+    --muted: #57534e;
+    --bg-soft: #fafaf9;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    color: var(--ink);
+    font: 17px/1.65 Georgia, "Times New Roman", serif;
+    background: #fff;
+  }
+  h1, h2, h3 { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; line-height: 1.2; }
+  .container { max-width: 960px; margin: 0 auto; padding: 0 20px; }
+
+  header {
+    background: linear-gradient(160deg, #ecfeff 0%, #cffafe 55%, #a5f3fc 100%);
+    padding: 90px 0 100px;
+    text-align: center;
+  }
+  header h1 { font-size: 44px; margin: 0 0 18px; }
+  header p.lead { font-size: 21px; color: var(--muted); max-width: 620px; margin: 0 auto 36px; }
+  .cta {
+    display: inline-block;
+    background: var(--accent);
+    color: #fff;
+    text-decoration: none;
+    font-family: system-ui, sans-serif;
+    font-size: 18px;
+    padding: 14px 34px;
+    border-radius: 999px;
+    transition: background .2s;
+  }
+  .cta:hover { background: var(--accent-dark); }
+
+  section { padding: 72px 0; }
+  section.soft { background: var(--bg-soft); }
+  h2 { font-size: 30px; margin: 0 0 36px; text-align: center; }
+
+  .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 28px; }
+  .feature { text-align: center; padding: 0 8px; }
+  .feature .icon { font-size: 40px; }
+  .feature h3 { font-size: 19px; margin: 14px 0 8px; }
+  .feature p { color: var(--muted); font-size: 16px; margin: 0; }
+
+  .about { display: grid; grid-template-columns: 1fr 1fr; gap: 44px; align-items: center; }
+  .about img { width: 100%; border-radius: 14px; display: block; }
+  .about p { color: var(--muted); }
+  @media (max-width: 700px) {
+    .about { grid-template-columns: 1fr; }
+    header h1 { font-size: 32px; }
+  }
+
+  .quote {
+    max-width: 640px; margin: 0 auto; text-align: center;
+    font-size: 21px; font-style: italic; color: var(--muted);
+  }
+  .quote footer { font-size: 16px; font-style: normal; margin-top: 16px; color: var(--ink); }
+
+  .site-footer {
+    background: var(--ink); color: #d6d3d1;
+    padding: 44px 0; font-size: 15px;
+    font-family: system-ui, sans-serif;
+  }
+  .site-footer .container { display: flex; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+  .site-footer a { color: #a5f3fc; text-decoration: none; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="container">
+    <h1 editable>Керамика, сделанная руками и с <a href="https://ya.ru">любовью</a></h1>
+    <p class="lead" editable>Студия «Морская пена» — мастерские по лепке и гончарному кругу
+      для взрослых и детей. Первое занятие — бесплатно.</p>
+    <a class="cta" href="#contacts" editable>Записаться на занятие</a>
+  </div>
+</header>
+
+<section>
+  <div class="container">
+    <h2 editable>Почему к нам возвращаются</h2>
+    <div class="features">
+      <div class="feature">
+        <div class="icon">🏺</div>
+        <h3 editable>Маленькие группы</h3>
+        <p editable>До шести человек на занятии — мастер успевает уделить время каждому.</p>
+      </div>
+      <div class="feature">
+        <div class="icon">🔥</div>
+        <h3 editable>Собственная печь</h3>
+        <p editable>Обжигаем работы у себя в студии. Ваша чашка <b>будет</b> готова уже через неделю.</p>
+      </div>
+      <div class="feature">
+        <div class="icon">🎁</div>
+        <h3 editable>Всё включено</h3>
+        <p editable>Глина, глазури, инструменты и фартук уже входят в стоимость занятия.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="soft">
+  <div class="container about">
+    <img editable alt="Фотография студии"
+         src="data:image/svg+xml,%3Csvg xmlns=&#039;http://www.w3.org/2000/svg&#039; width=&#039;640&#039; height=&#039;480&#039;%3E%3Crect width=&#039;640&#039; height=&#039;480&#039; fill=&#039;%23a5f3fc&#039;/%3E%3Crect x=&#039;0&#039; y=&#039;300&#039; width=&#039;640&#039; height=&#039;180&#039; fill=&#039;%230e7490&#039;/%3E%3Ccircle cx=&#039;480&#039; cy=&#039;120&#039; r=&#039;60&#039; fill=&#039;%23ecfeff&#039;/%3E%3Ctext x=&#039;320&#039; y=&#039;250&#039; font-family=&#039;sans-serif&#039; font-size=&#039;28&#039; fill=&#039;%23155e75&#039; text-anchor=&#039;middle&#039;%3EФото студии — кликните, чтобы заменить%3C/text%3E%3C/svg%3E">
+    <div>
+      <h2 style="text-align:left" editable>О студии</h2>
+      <p editable>Мы открылись в 2019 году в маленьком подвале на набережной,
+        а сегодня у нас два светлых зала, шесть гончарных кругов и своя печь для обжига.
+        За это время слепить свою первую чашку к нам приходили больше трёх тысяч человек.</p>
+      <p editable>Ведут занятия керамисты с художественным образованием и десятилетним
+        стажем. Покажем, расскажем и подстрахуем — даже если вы впервые трогаете глину.</p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="container">
+    <blockquote class="quote" editable>
+      «Пришла снять стресс после работы, а в итоге у меня дома уже целый сервиз
+      собственного производства. Самое душевное место в городе!»
+      <footer>— Анна, ученица студии</footer>
+    </blockquote>
+  </div>
+</section>
+
+<footer class="site-footer" id="contacts">
+  <div class="container">
+    <div editable>
+      <strong>Студия «Морская пена»</strong><br>
+      Набережная реки Смородины, 12<br>
+      Ежедневно с 10:00 до 21:00
+    </div>
+    <div editable>
+      Телефон: <a href="tel:+70000000000">+7 (000) 000-00-00</a><br>
+      Почта: <a href="mailto:hello@example.com">hello@example.com</a><br>
+      © 2026 Морская пена
+    </div>
+  </div>
+</footer>
+
+</body>
+</html>

@@ -41,11 +41,11 @@ docker run --rm -it -v "$PWD":/app -w /app -u "$(id -u):$(id -g)" -p 8080:8080 \
 
 Open <http://localhost:8080/editor.php>, set a password and try the demo pages:
 
-- `en/index.html` — an English landing page marked up with `editable`
-  attributes (it also shows how pages in subdirectories are handled);
-- `index.html` — the same landing page in Russian;
+- `index.html` — a landing page marked up with `editable` attributes;
 - `plain.html` — a plain page without any markup, to try free mode and
-  markup mode.
+  markup mode;
+- `ru/index.html` and `ru/plain.html` — the same pages in Russian (they also
+  show how pages in subdirectories are handled).
 
 ## Installing on a site
 
@@ -177,8 +177,8 @@ site/
     └── versions/     # versions per file
 ```
 
-The repository also contains the demo pages `en/index.html`, `index.html` and
-`plain.html`.
+The repository also contains the demo pages `index.html` and `plain.html`,
+plus their Russian versions in `ru/`.
 
 ## License
 
