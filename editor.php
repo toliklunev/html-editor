@@ -13,6 +13,7 @@
  * Подробности: README.md, https://github.com/toliklunev/html-editor
  *
  * Требования: PHP 8.1+.
+ * Лицензия: MIT, Copyright (c) 2026 Anatoly Lunev (см. LICENSE).
  */
 declare(strict_types=1);
 
