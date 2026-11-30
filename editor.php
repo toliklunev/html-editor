@@ -896,6 +896,13 @@ function editor_inject(string $file, string $csrf, string $mtime): string
     '#lp-bar button:hover,#lp-bar a:hover{background:#4b5563}',
     '#lp-bar .lp-primary{background:#2563eb}',
     '#lp-bar .lp-primary:hover{background:#1d4ed8}',
+    '#lp-bar .lp-fmt{min-width:36px;padding:7px 9px;text-align:center}',
+    '#lp-bar .lp-b{font-weight:700}',
+    '#lp-bar .lp-i{font-style:italic}',
+    '#lp-bar .lp-u{text-decoration:underline}',
+    '#lp-bar .lp-s{text-decoration:line-through}',
+    '#lp-bar .lp-on{background:#2563eb;box-shadow:inset 0 0 0 1px #93c5fd}',
+    '#lp-bar .lp-sep{width:1px;align-self:stretch;background:#4b5563;margin:0 3px}',
     '#lp-status{opacity:.8;white-space:nowrap;margin-right:2px}'
   ].join('');
   document.head.appendChild(style);
@@ -933,29 +940,94 @@ function editor_inject(string $file, string $csrf, string $mtime): string
   });
 
   document.addEventListener('keydown', function (ev) {
-    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+    if (!ev.ctrlKey && !ev.metaKey) return;
+    var k = ev.key.toLowerCase();
+    // вторые варианты — те же клавиши в русской раскладке
+    if (k === 's' || k === 'ы') {
       ev.preventDefault();
       save();
+    } else if (k === 'k' || k === 'л') {
+      ev.preventDefault();
+      editLink();
     }
   });
+
+  /* ---- отслеживание выделения ----
+     Клик по кнопке панели уводит фокус из contenteditable и теряет
+     выделение, поэтому запоминаем последнее выделение внутри editable
+     и восстанавливаем его перед применением форматирования. */
+  var lastRange = null;
+  var stateButtons = {};
+
+  function selectionHost(sel) {
+    var n = sel && sel.anchorNode;
+    if (!n) return null;
+    if (n.nodeType === 3) n = n.parentElement;
+    if (!n || !n.closest || n.closest('[data-lp-editor]')) return null;
+    return n.closest('[editable]');
+  }
+
+  document.addEventListener('selectionchange', function () {
+    var sel = document.getSelection();
+    if (selectionHost(sel) && sel.rangeCount > 0) {
+      lastRange = sel.getRangeAt(0).cloneRange();
+    }
+    updateFmtState();
+  });
+
+  function restoreSelection() {
+    var sel = document.getSelection();
+    if (selectionHost(sel)) return true;
+    if (!lastRange) return false;
+    var n = lastRange.commonAncestorContainer;
+    var el = n.nodeType === 3 ? n.parentElement : n;
+    var host = el && el.closest ? el.closest('[editable]') : null;
+    if (!host) return false;
+    host.focus({ preventScroll: true });
+    sel.removeAllRanges();
+    sel.addRange(lastRange);
+    return true;
+  }
+
+  function applyFmt(cmd, value) {
+    if (!restoreSelection()) {
+      setStatus('Сначала поставьте курсор в редактируемый блок');
+      return;
+    }
+    try { document.execCommand('styleWithCSS', false, false); } catch (e) {}
+    document.execCommand(cmd, false, value || null);
+    markDirty();
+    updateFmtState();
+  }
+
+  function updateFmtState() {
+    Object.keys(stateButtons).forEach(function (cmd) {
+      var on = false;
+      try { on = document.queryCommandState(cmd); } catch (e) {}
+      stateButtons[cmd].classList.toggle('lp-on', on);
+    });
+  }
 
   /* ---- панель ---- */
   var bar = document.createElement('div');
   bar.id = 'lp-bar';
   bar.setAttribute('data-lp-editor', '');
+  // панель не забирает фокус — иначе теряется выделение в тексте
+  bar.addEventListener('mousedown', function (ev) { ev.preventDefault(); });
 
   var status = document.createElement('span');
   status.id = 'lp-status';
   status.textContent = all.length
-    ? 'Режим редактирования · элементов: ' + all.length
+    ? 'Редактирование · блоков: ' + all.length
     : 'На странице нет элементов с атрибутом editable';
   bar.appendChild(status);
 
-  function addBtn(label, onClick, primary) {
+  function addBtn(label, title, onClick, cls) {
     var b = document.createElement('button');
     b.type = 'button';
     b.textContent = label;
-    if (primary) b.className = 'lp-primary';
+    if (title) b.title = title;
+    if (cls) b.className = cls;
     b.addEventListener('click', onClick);
     bar.appendChild(b);
     return b;
@@ -967,10 +1039,36 @@ function editor_inject(string $file, string $csrf, string $mtime): string
     bar.appendChild(a);
     return a;
   }
+  function addSep() {
+    var s = document.createElement('span');
+    s.className = 'lp-sep';
+    bar.appendChild(s);
+  }
 
-  addBtn('💾 Сохранить', save, true);
-  addBtn('🔗 Ссылка', editLink);
-  addBtn('↩ Отменить всё', function () {
+  addSep();
+  stateButtons.bold = addBtn('B', 'Жирный (Ctrl+B)',
+    function () { applyFmt('bold'); }, 'lp-fmt lp-b');
+  stateButtons.italic = addBtn('I', 'Курсив (Ctrl+I)',
+    function () { applyFmt('italic'); }, 'lp-fmt lp-i');
+  stateButtons.underline = addBtn('U', 'Подчёркнутый (Ctrl+U)',
+    function () { applyFmt('underline'); }, 'lp-fmt lp-u');
+  stateButtons.strikeThrough = addBtn('S', 'Зачёркнутый',
+    function () { applyFmt('strikeThrough'); }, 'lp-fmt lp-s');
+  addBtn('•', 'Маркированный список',
+    function () { applyFmt('insertUnorderedList'); }, 'lp-fmt');
+  addBtn('1.', 'Нумерованный список',
+    function () { applyFmt('insertOrderedList'); }, 'lp-fmt');
+  addBtn('🔗', 'Ссылка: выделите текст или поставьте курсор в ссылку (Ctrl+K)',
+    editLink, 'lp-fmt');
+  addBtn('🧹', 'Убрать форматирование с выделенного',
+    function () { applyFmt('removeFormat'); }, 'lp-fmt');
+  addBtn('↶', 'Отменить (Ctrl+Z)',
+    function () { applyFmt('undo'); }, 'lp-fmt');
+  addBtn('↷', 'Вернуть (Ctrl+Shift+Z)',
+    function () { applyFmt('redo'); }, 'lp-fmt');
+  addSep();
+  addBtn('💾 Сохранить', 'Сохранить изменения (Ctrl+S)', save, 'lp-primary');
+  addBtn('↺ Отменить всё', 'Перезагрузить страницу, отменив все несохранённые изменения', function () {
     if (!dirty || confirm('Отменить все несохранённые изменения?')) {
       dirty = false;
       location.reload();
@@ -983,21 +1081,47 @@ function editor_inject(string $file, string $csrf, string $mtime): string
   function setStatus(text) { status.textContent = text; }
   function markDirty() { dirty = true; setStatus('Есть несохранённые изменения'); }
 
-  /* ---- правка ссылок ---- */
+  /* ---- ссылки: создание, правка, удаление ---- */
   function editLink() {
-    var sel = document.getSelection();
-    var n = sel && sel.anchorNode;
-    if (n && n.nodeType === 3) n = n.parentElement;
-    var a = n && n.closest ? n.closest('a') : null;
-    if (!a || !a.closest('[editable]')) {
-      alert('Поставьте курсор в текст ссылки внутри редактируемого блока, затем нажмите «Ссылка».');
+    if (!restoreSelection()) {
+      alert('Выделите текст в редактируемом блоке или поставьте курсор внутрь ссылки.');
       return;
     }
-    var v = prompt('Адрес ссылки:', a.getAttribute('href') || '');
-    if (v === null) return;
-    a.setAttribute('href', v);
+    var sel = document.getSelection();
+    var n = sel.anchorNode;
+    if (n && n.nodeType === 3) n = n.parentElement;
+    var a = n && n.closest ? n.closest('a') : null;
+
+    if (a && a.closest('[editable]')) {
+      var v = prompt('Адрес ссылки (пустое значение — убрать ссылку):', a.getAttribute('href') || '');
+      if (v === null) return;
+      if (v === '') {
+        if (a.hasAttribute('editable')) {
+          alert('Этот элемент сам является ссылкой — убрать её нельзя, можно только сменить адрес.');
+          return;
+        }
+        while (a.firstChild) a.parentNode.insertBefore(a.firstChild, a);
+        a.remove();
+        setStatus('Ссылка убрана (не забудьте сохранить)');
+      } else {
+        a.setAttribute('href', v);
+        setStatus('Ссылка изменена (не забудьте сохранить)');
+      }
+      markDirty();
+      return;
+    }
+
+    if (sel.isCollapsed) {
+      alert('Чтобы создать ссылку, сначала выделите текст.');
+      return;
+    }
+    var range = sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
+    var v2 = prompt('Адрес ссылки:', 'https://');
+    if (!v2 || v2 === 'https://') return;
+    if (range) { sel.removeAllRanges(); sel.addRange(range); }
+    document.execCommand('createLink', false, v2);
     markDirty();
-    setStatus('Ссылка изменена (не забудьте сохранить)');
+    setStatus('Ссылка добавлена (не забудьте сохранить)');
   }
 
   /* ---- замена изображений ---- */
