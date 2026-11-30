@@ -197,35 +197,102 @@ function check_csrf_json(): void
     }
 }
 
-/** Проверяет имя редактируемого файла и возвращает полный путь. */
+/** Проверяет относительный путь редактируемого файла и возвращает полный путь. */
 function resolve_file(string $name, bool $json): string
 {
     $fail = function (string $msg) use ($json): never {
         $json ? json_out(['ok' => false, 'error' => $msg], 400) : page_fail($msg);
     };
-    if ($name === '' || $name !== basename($name) || str_contains($name, "\0")) {
+    if ($name === '' || str_contains($name, "\0") || str_contains($name, '\\')
+        || $name[0] === '/' || str_contains($name, '//')) {
+        $fail('Некорректное имя файла.');
+    }
+    // запрещены сегменты "..", "." и скрытые файлы/каталоги
+    if (preg_match('#(^|/)\.#', $name)) {
         $fail('Некорректное имя файла.');
     }
     if (!preg_match('/\.html?$/i', $name)) {
         $fail('Редактировать можно только .html/.htm файлы.');
     }
+    if (explode('/', $name, 2)[0] === 'lp-data') {
+        $fail('Это служебная директория редактора.');
+    }
     $path = BASE_DIR . '/' . $name;
     if (!is_file($path)) {
         $fail('Файл не найден: ' . $name);
     }
+    // симлинки наружу тоже не редактируем
+    $real = realpath($path);
+    $base = realpath(BASE_DIR);
+    if ($real === false || $base === false || !str_starts_with($real, $base . DIRECTORY_SEPARATOR)) {
+        $fail('Некорректное имя файла.');
+    }
     return $path;
 }
 
+/** HTML-файлы в директории лендинга и её поддиректориях (относительные пути). */
 function list_html_files(): array
 {
-    $files = [];
-    foreach (scandir(BASE_DIR) ?: [] as $f) {
-        if (preg_match('/\.html?$/i', $f) && is_file(BASE_DIR . '/' . $f)) {
-            $files[] = $f;
+    $skipDirs = ['lp-data', 'uploads'];
+    $inner = new RecursiveDirectoryIterator(BASE_DIR, FilesystemIterator::SKIP_DOTS);
+    $filter = new RecursiveCallbackFilterIterator(
+        $inner,
+        function (SplFileInfo $cur) use ($skipDirs): bool {
+            $name = $cur->getFilename();
+            if ($name !== '' && $name[0] === '.') {
+                return false; // скрытые файлы и каталоги (.git и т.п.)
+            }
+            if ($cur->isDir()) {
+                return !in_array($name, $skipDirs, true);
+            }
+            return (bool)preg_match('/\.html?$/i', $name);
         }
+    );
+    $it = new RecursiveIteratorIterator($filter);
+    $it->setMaxDepth(8);
+
+    $files = [];
+    foreach ($it as $f) {
+        $rel = substr($f->getPathname(), strlen(BASE_DIR) + 1);
+        $files[] = str_replace(DIRECTORY_SEPARATOR, '/', $rel);
     }
     sort($files, SORT_NATURAL | SORT_FLAG_CASE);
     return $files;
+}
+
+/** Абсолютный URL-путь до editor.php — не зависит от тега <base> на странице. */
+function self_href(): string
+{
+    $path = strtok((string)($_SERVER['REQUEST_URI'] ?? ''), '?');
+    return is_string($path) && $path !== '' ? $path : SELF_URL;
+}
+
+/** Относительный путь как href: каждый сегмент кодируется отдельно. */
+function href_path(string $file): string
+{
+    return implode('/', array_map('rawurlencode', explode('/', $file)));
+}
+
+/**
+ * Для файла из поддиректории добавляет <base>, чтобы относительные пути
+ * картинок и стилей работали при отдаче страницы через editor.php.
+ * В сохраняемый файл тег не попадает: сервер патчит исходник точечно.
+ */
+function inject_base(string $html, string $file): string
+{
+    $dir = dirname($file);
+    if ($dir === '.' || $dir === '') {
+        return $html;
+    }
+    if (preg_match('/<base[\s>]/i', $html)) {
+        return $html; // у страницы уже есть свой base
+    }
+    $tag = "\n" . '<base data-lp-editor href="' . e($dir) . '/">';
+    if (preg_match('/<head\b[^>]*>/i', $html, $m, PREG_OFFSET_CAPTURE)) {
+        $pos = (int)$m[0][1] + strlen($m[0][0]);
+        return substr_replace($html, $tag, $pos, 0);
+    }
+    return $tag . $html;
 }
 
 /* ============================== Версии ============================== */
@@ -829,8 +896,15 @@ function do_upload(): never
     if (!move_uploaded_file($f['tmp_name'], UPLOADS_DIR . '/' . $name)) {
         json_out(['ok' => false, 'error' => 'Не удалось сохранить файл. Проверьте права на uploads/.'], 500);
     }
-    // Относительный URL: editor.php и html-файлы лежат в одной директории
-    json_out(['ok' => true, 'url' => 'uploads/' . $name]);
+    // URL строится относительно редактируемого файла: странице из
+    // поддиректории нужен префикс ../ до общей папки uploads в корне
+    $fileParam = (string)($_POST['file'] ?? '');
+    $prefix = '';
+    if ($fileParam !== '') {
+        resolve_file($fileParam, true);
+        $prefix = str_repeat('../', substr_count($fileParam, '/'));
+    }
+    json_out(['ok' => true, 'url' => $prefix . 'uploads/' . $name]);
 }
 
 function do_mark(): never
@@ -1059,6 +1133,7 @@ function view_dashboard(): never
     foreach ($files as $f) {
         $fe = e($f);
         $fu = e(rawurlencode($f));
+        $fh = e(href_path($f));
         $size = number_format((float)filesize(BASE_DIR . '/' . $f), 0, '', ' ');
         $mtime = date('d.m.Y H:i', (int)filemtime(BASE_DIR . '/' . $f));
         $blocks = count_editable((string)file_get_contents(BASE_DIR . '/' . $f));
@@ -1115,7 +1190,7 @@ HTML;
   <div class="file-row">
     <span class="file-name">{$fe}</span>
     <span class="file-meta">{$size} Б · изменён {$mtime} · {$blocksNote}</span>
-    <a class="btn" href="{$fe}" target="_blank">Открыть</a>
+    <a class="btn" href="{$fh}" target="_blank">Открыть</a>
     <a class="btn" href="{$self}?action=markup&file={$fu}">Разметить</a>
     <a class="btn" href="{$self}?action=source&file={$fu}">Код</a>
     <a class="btn btn-primary" href="{$self}?action=edit&file={$fu}">Редактировать</a>
@@ -1130,7 +1205,7 @@ HTML;
 
     layout('Редактор лендинга', <<<HTML
 <div class="topbar">
-  <h1 style="margin:0">Редактор лендинга <small>файлы в текущей директории</small></h1>
+  <h1 style="margin:0">Редактор лендинга <small>HTML-файлы, включая поддиректории</small></h1>
   <form method="post" action="{$self}">
     <input type="hidden" name="action" value="logout">
     <input type="hidden" name="csrf" value="{$csrf}">
@@ -1167,7 +1242,7 @@ function view_edit(): never
     $file = (string)($_GET['file'] ?? '');
     $path = resolve_file($file, false);
 
-    $html = (string)file_get_contents($path);
+    $html = inject_base((string)file_get_contents($path), $file);
     // страница без разметки (или ?all=1) редактируется в свободном режиме:
     // блоки выбирает эвристика, атрибуты в файл не записываются
     $mode = (isset($_GET['all']) || count_editable($html) === 0) ? 'free' : 'attr';
@@ -1189,9 +1264,9 @@ function view_preview(): never
     $ver = (string)($_GET['ver'] ?? '');
     $vpath = version_path($file, $ver, false);
 
-    $html = (string)file_get_contents($vpath);
+    $html = inject_base((string)file_get_contents($vpath), $file);
     $date = e(version_date($ver));
-    $back = e(SELF_URL . '?versions=' . rawurlencode($file));
+    $back = e(self_href() . '?versions=' . rawurlencode($file));
     $banner = <<<HTML
 <div style="position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:2147483647;
 background:#111827;color:#f9fafb;padding:10px 16px;border-radius:12px;
@@ -1417,7 +1492,7 @@ function view_markup(): never
     $file = (string)($_GET['file'] ?? '');
     $path = resolve_file($file, false);
 
-    $html = (string)file_get_contents($path);
+    $html = inject_base((string)file_get_contents($path), $file);
     $inject = markup_inject($file, csrf_token(), (string)filemtime($path));
     $p = strripos($html, '</body>');
     $html = $p !== false ? substr_replace($html, $inject, $p, 0) : $html . $inject;
@@ -1525,16 +1600,17 @@ HTML);
 
 function editor_inject(string $file, string $csrf, string $mtime, string $mode): string
 {
+    $self = self_href(); // абсолютный путь: страница может содержать <base>
     $cfg = json_encode([
         'file'        => $file,
         'csrf'        => $csrf,
         'mtime'       => $mtime,
         'mode'        => $mode,
-        'endpoint'    => SELF_URL,
-        'dashboard'   => SELF_URL,
-        'versionsUrl' => SELF_URL . '?versions=' . rawurlencode($file),
-        'markupUrl'   => SELF_URL . '?action=markup&file=' . rawurlencode($file),
-        'editAllUrl'  => SELF_URL . '?action=edit&file=' . rawurlencode($file) . '&all=1',
+        'endpoint'    => $self,
+        'dashboard'   => $self,
+        'versionsUrl' => $self . '?versions=' . rawurlencode($file),
+        'markupUrl'   => $self . '?action=markup&file=' . rawurlencode($file),
+        'editAllUrl'  => $self . '?action=edit&file=' . rawurlencode($file) . '&all=1',
     ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
 
     $runtime = <<<'JS'
@@ -1872,6 +1948,7 @@ function editor_inject(string $file, string $csrf, string $mtime, string $mode):
       var fd = new FormData();
       fd.append('action', 'upload');
       fd.append('csrf', CFG.csrf);
+      fd.append('file', CFG.file);
       fd.append('image', f);
       setStatus('Загрузка изображения…');
       fetch(CFG.endpoint, { method: 'POST', body: fd, credentials: 'same-origin' })
@@ -1962,13 +2039,14 @@ JS;
 
 function markup_inject(string $file, string $csrf, string $mtime): string
 {
+    $self = self_href(); // абсолютный путь: страница может содержать <base>
     $cfg = json_encode([
         'file'      => $file,
         'csrf'      => $csrf,
         'mtime'     => $mtime,
-        'endpoint'  => SELF_URL,
-        'dashboard' => SELF_URL,
-        'editUrl'   => SELF_URL . '?action=edit&file=' . rawurlencode($file),
+        'endpoint'  => $self,
+        'dashboard' => $self,
+        'editUrl'   => $self . '?action=edit&file=' . rawurlencode($file),
     ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
 
     $runtime = <<<'JS'
