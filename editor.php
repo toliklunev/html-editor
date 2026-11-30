@@ -22,6 +22,8 @@ const MIN_PASS_LEN     = 8;
 const LOCK_AFTER       = 5;                // неудачных попыток входа до блокировки
 const LOCK_SECONDS     = 60;               // длительность блокировки
 const UPLOAD_MAX_BYTES = 10 * 1024 * 1024; // лимит загружаемой картинки
+const LANGS            = ['en' => 'English', 'ru' => 'Русский']; // языки интерфейса
+const LANG_COOKIE      = 'lp_lang';
 
 define('BASE_DIR', __DIR__);
 define('DATA_DIR', BASE_DIR . '/lp-data');
@@ -38,6 +40,8 @@ session_name('LPEDITOR');
 session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'path' => '/']);
 session_start();
 
+define('LANG', detect_lang());
+
 ensure_dirs();
 route();
 exit;
@@ -47,6 +51,22 @@ exit;
 function route(): void
 {
     $action = (string)($_POST['action'] ?? $_GET['action'] ?? '');
+
+    // Смена языка: ?lang=xx на любой странице, выбор запоминается в cookie
+    if (isset($_GET['lang'])) {
+        $l = $_GET['lang'];
+        if (is_string($l) && isset(LANGS[$l])) {
+            setcookie(LANG_COOKIE, $l, [
+                'expires'  => time() + 365 * 86400,
+                'path'     => '/',
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ]);
+        }
+        $q = $_GET;
+        unset($q['lang']);
+        redirect(SELF_URL . ($q ? '?' . http_build_query($q) : ''));
+    }
 
     // Первый запуск: пароль ещё не задан
     if (!is_file(CONFIG_FILE)) {
@@ -72,7 +92,7 @@ function route(): void
     if (!is_authed()) {
         // Для AJAX отвечаем JSON-ошибкой, для страниц — форма входа
         if (in_array($action, ['save', 'upload', 'mark', 'source_save'], true)) {
-            json_out(['ok' => false, 'error' => 'Сессия истекла. Войдите заново.'], 401);
+            json_out(['ok' => false, 'error' => t('Session expired. Please log in again.')], 401);
         }
         view_login();
         return;
@@ -101,6 +121,109 @@ function e(string $s): string
     return htmlspecialchars($s, ENT_QUOTES, 'UTF-8');
 }
 
+/* ============================ Локализация ============================ */
+/*
+ * Строки интерфейса пишутся в коде по-английски и служат ключами
+ * словаря ru_strings() в конце файла. Подстановки — {имя}.
+ */
+
+/** Язык интерфейса: cookie, затем Accept-Language браузера, иначе английский. */
+function detect_lang(): string
+{
+    $c = $_COOKIE[LANG_COOKIE] ?? '';
+    if (is_string($c) && isset(LANGS[$c])) {
+        return $c;
+    }
+    $best = 'en';
+    $bestQ = -1.0;
+    foreach (explode(',', (string)($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? '')) as $part) {
+        $bits = explode(';', trim($part));
+        $code = strtolower(substr(trim($bits[0]), 0, 2));
+        $q = 1.0;
+        foreach (array_slice($bits, 1) as $b) {
+            if (preg_match('/^\s*q=([0-9.]+)/', $b, $m)) {
+                $q = (float)$m[1];
+            }
+        }
+        if (isset(LANGS[$code]) && $q > $bestQ) {
+            $best = $code;
+            $bestQ = $q;
+        }
+    }
+    return $best;
+}
+
+/** Перевод строки интерфейса с подстановкой {переменных} (результат — текст). */
+function t(string $s, array $vars = []): string
+{
+    if (LANG === 'ru') {
+        $s = ru_strings()[$s] ?? $s;
+    }
+    foreach ($vars as $k => $v) {
+        $s = str_replace('{' . $k . '}', (string)$v, $s);
+    }
+    return $s;
+}
+
+/** Переводчик для шаблонов: в heredoc пишется {$T('Text')} — результат уже экранирован. */
+function tr(): Closure
+{
+    return fn(string $s, array $vars = []): string => e(t($s, $vars));
+}
+
+/** Как t(), но возвращает HTML: текст экранируется, значения $html вставляются как есть. */
+function th(string $s, array $html = []): string
+{
+    $out = e(t($s));
+    foreach ($html as $k => $v) {
+        $out = str_replace('{' . $k . '}', (string)$v, $out);
+    }
+    return $out;
+}
+
+/** Переводы для встраиваемого JS: только ключи, которые скрипт использует как T('…'). */
+function js_i18n(string $js): object
+{
+    $out = [];
+    if (LANG === 'ru' && preg_match_all('/\bT\(\'([^\']*)\'/', $js, $m)) {
+        $dict = ru_strings();
+        foreach (array_unique($m[1]) as $k) {
+            if (isset($dict[$k])) {
+                $out[$k] = $dict[$k];
+            }
+        }
+    }
+    return (object)$out;
+}
+
+/** Переключатель языка: ссылки на текущую страницу с ?lang=xx. */
+function lang_switch(): string
+{
+    $items = [];
+    foreach (LANGS as $code => $name) {
+        if ($code === LANG) {
+            $items[] = '<strong>' . e($name) . '</strong>';
+            continue;
+        }
+        $q = $_GET;
+        $q['lang'] = $code;
+        $items[] = '<a href="' . e(SELF_URL . '?' . http_build_query($q)) . '" lang="' . $code . '">'
+            . e($name) . '</a>';
+    }
+    return '<nav class="langs" aria-label="Language">' . implode(' · ', $items) . '</nav>';
+}
+
+function fmt_size(int $bytes): string
+{
+    return t('{n} B', ['n' => number_format($bytes, 0, '', LANG === 'ru' ? ' ' : ',')]);
+}
+
+function fmt_date(DateTimeInterface|int $when, bool $seconds = false): string
+{
+    $fmt = (LANG === 'ru' ? 'd.m.Y H:i' : 'Y-m-d H:i') . ($seconds ? ':s' : '');
+    return is_int($when) ? date($fmt, $when) : $when->format($fmt);
+}
+
 function redirect(string $url): never
 {
     header('Location: ' . $url);
@@ -119,7 +242,8 @@ function page_fail(string $msg, int $code = 400): never
 {
     http_response_code($code);
     header('Content-Type: text/html; charset=utf-8');
-    echo '<meta charset="utf-8"><p>' . e($msg) . '</p><p><a href="' . e(SELF_URL) . '">← Назад</a></p>';
+    echo '<!DOCTYPE html><html lang="' . LANG . '"><meta charset="utf-8"><p>' . e($msg)
+        . '</p><p><a href="' . e(SELF_URL) . '">' . e(t('← Back')) . '</a></p>';
     exit;
 }
 
@@ -190,14 +314,14 @@ function csrf_ok(): bool
 function check_csrf_page(): void
 {
     if (!csrf_ok()) {
-        page_fail('Недействительный CSRF-токен. Обновите страницу и повторите.', 403);
+        page_fail(t('Invalid CSRF token. Reload the page and try again.'), 403);
     }
 }
 
 function check_csrf_json(): void
 {
     if (!csrf_ok()) {
-        json_out(['ok' => false, 'error' => 'Недействительный CSRF-токен. Обновите страницу.'], 403);
+        json_out(['ok' => false, 'error' => t('Invalid CSRF token. Reload the page.')], 403);
     }
 }
 
@@ -209,27 +333,27 @@ function resolve_file(string $name, bool $json): string
     };
     if ($name === '' || str_contains($name, "\0") || str_contains($name, '\\')
         || $name[0] === '/' || str_contains($name, '//')) {
-        $fail('Некорректное имя файла.');
+        $fail(t('Invalid file name.'));
     }
     // запрещены сегменты "..", "." и скрытые файлы/каталоги
     if (preg_match('#(^|/)\.#', $name)) {
-        $fail('Некорректное имя файла.');
+        $fail(t('Invalid file name.'));
     }
     if (!preg_match('/\.html?$/i', $name)) {
-        $fail('Редактировать можно только .html/.htm файлы.');
+        $fail(t('Only .html/.htm files can be edited.'));
     }
     if (explode('/', $name, 2)[0] === 'lp-data') {
-        $fail('Это служебная директория редактора.');
+        $fail(t('This is the editor service directory.'));
     }
     $path = BASE_DIR . '/' . $name;
     if (!is_file($path)) {
-        $fail('Файл не найден: ' . $name);
+        $fail(t('File not found: {file}', ['file' => $name]));
     }
     // симлинки наружу тоже не редактируем
     $real = realpath($path);
     $base = realpath(BASE_DIR);
     if ($real === false || $base === false || !str_starts_with($real, $base . DIRECTORY_SEPARATOR)) {
-        $fail('Некорректное имя файла.');
+        $fail(t('Invalid file name.'));
     }
     return $path;
 }
@@ -346,11 +470,11 @@ function version_path(string $file, string $ver, bool $json): string
         $json ? json_out(['ok' => false, 'error' => $msg], 400) : page_fail($msg);
     };
     if (!preg_match('/^\d{8}_\d{6}_[0-9a-f]+\.html$/', $ver)) {
-        $fail('Некорректное имя версии.');
+        $fail(t('Invalid version name.'));
     }
     $path = versions_dir($file) . '/' . $ver;
     if (!is_file($path)) {
-        $fail('Версия не найдена.');
+        $fail(t('Version not found.'));
     }
     return $path;
 }
@@ -358,7 +482,7 @@ function version_path(string $file, string $ver, bool $json): string
 function version_date(string $ver): string
 {
     $dt = DateTime::createFromFormat('Ymd_His', substr($ver, 0, 15));
-    return $dt ? $dt->format('d.m.Y H:i:s') : $ver;
+    return $dt ? fmt_date($dt, true) : $ver;
 }
 
 /* ========================= Патчинг HTML ========================= */
@@ -405,7 +529,7 @@ function patch_html(string $src, array $edits): array
         }
 
         if (!array_key_exists($idx, $edits)) {
-            return ['ok' => false, 'error' => 'Структура страницы изменилась: на диске больше editable-элементов, чем в редакторе. Перезагрузите страницу редактора.'];
+            return ['ok' => false, 'error' => t('The page structure has changed: the file on disk has more editable elements than the editor. Reload the editor page.')];
         }
         $edit = $edits[$idx];
         $idx++;
@@ -432,7 +556,7 @@ function patch_html(string $src, array $edits): array
         // 2) innerHTML — от конца открывающего тега до парного закрывающего
         $closing = find_closing_tag($out, $tag, $afterOpen);
         if ($closing === null) {
-            return ['ok' => false, 'error' => "Не найден закрывающий тег </{$tag}> для editable-элемента №{$idx}. Все editable-элементы должны иметь явный закрывающий тег."];
+            return ['ok' => false, 'error' => t('Closing tag </{tag}> not found for editable element #{n}. All editable elements must have an explicit closing tag.', ['tag' => $tag, 'n' => $idx])];
         }
         [$closeStart, $closeEnd] = $closing;
         if (array_key_exists('inner', $edit)) {
@@ -444,7 +568,7 @@ function patch_html(string $src, array $edits): array
     }
 
     if ($idx !== count($edits)) {
-        return ['ok' => false, 'error' => 'Структура страницы изменилась: в редакторе больше editable-элементов, чем на диске. Перезагрузите страницу редактора.'];
+        return ['ok' => false, 'error' => t('The page structure has changed: the editor has more editable elements than the file on disk. Reload the editor page.')];
     }
     return ['ok' => true, 'html' => $out];
 }
@@ -598,9 +722,7 @@ function apply_marks(string $src, array $marks): array
 
     $missing = array_keys(array_filter($want, fn($v) => $v === false));
     if ($missing) {
-        return ['ok' => false, 'error' => 'Не удалось найти в файле элементы: ' . implode(', ', $missing)
-            . '. Возможно, эти блоки создаёт JavaScript страницы — их нельзя разметить; '
-            . 'добавьте атрибут editable вручную через редактор кода.'];
+        return ['ok' => false, 'error' => t('Elements not found in the file: {list}. These blocks may be created by the page JavaScript and cannot be marked up; add the editable attribute manually in the code editor.', ['list' => implode(', ', $missing)])];
     }
     return ['ok' => true, 'html' => $out];
 }
@@ -650,7 +772,7 @@ function patch_by_ordinal(string $src, array $edits): array
             } else {
                 $closing = find_closing_tag($src, $tag, $afterOpen);
                 if ($closing === null) {
-                    return ['ok' => false, 'error' => "Не найден закрывающий тег </{$tag}> для блока {$key}."];
+                    return ['ok' => false, 'error' => t('Closing tag </{tag}> not found for block {key}.', ['tag' => $tag, 'key' => $key])];
                 }
                 $found[$key] = [$pos, $afterOpen, $closing[0], $closing[1]];
             }
@@ -661,8 +783,7 @@ function patch_by_ordinal(string $src, array $edits): array
 
     if (count($found) !== count($want)) {
         $missing = implode(', ', array_keys(array_diff_key($want, $found)));
-        return ['ok' => false, 'error' => 'Не удалось найти в файле блоки: ' . $missing
-            . '. Возможно, страницу изменяет JavaScript. Перезагрузите редактор.'];
+        return ['ok' => false, 'error' => t('Blocks not found in the file: {list}. The page may be modified by JavaScript. Reload the editor.', ['list' => $missing])];
     }
 
     // блоки не должны пересекаться (редактор не присылает вложенные)
@@ -671,7 +792,7 @@ function patch_by_ordinal(string $src, array $edits): array
     $prevEnd = -1;
     foreach ($ranges as $r) {
         if ($r[0] < $prevEnd) {
-            return ['ok' => false, 'error' => 'Редактируемые блоки пересекаются. Перезагрузите редактор.'];
+            return ['ok' => false, 'error' => t('Editable blocks overlap. Reload the editor.')];
         }
         $prevEnd = $r[3] ?? $r[1];
     }
@@ -733,10 +854,10 @@ function do_setup(): never
     $p1 = (string)($_POST['pass1'] ?? '');
     $p2 = (string)($_POST['pass2'] ?? '');
     if (mb_strlen($p1) < MIN_PASS_LEN) {
-        view_setup('Пароль должен быть не короче ' . MIN_PASS_LEN . ' символов.');
+        view_setup(t('The password must be at least {n} characters long.', ['n' => MIN_PASS_LEN]));
     }
     if ($p1 !== $p2) {
-        view_setup('Пароли не совпадают.');
+        view_setup(t('Passwords do not match.'));
     }
     save_config([
         'password_hash' => password_hash($p1, PASSWORD_DEFAULT),
@@ -754,7 +875,7 @@ function throttle_check(): ?string
     }
     $d = json_decode((string)file_get_contents(THROTTLE_FILE), true) ?: [];
     if (($d['fails'] ?? 0) >= LOCK_AFTER && time() < ($d['ts'] ?? 0) + LOCK_SECONDS) {
-        return 'Слишком много неудачных попыток. Подождите минуту и попробуйте снова.';
+        return t('Too many failed attempts. Wait a minute and try again.');
     }
     return null;
 }
@@ -776,7 +897,7 @@ function do_login(): never
     if ($pass === '' || !password_verify($pass, (string)($cfg['password_hash'] ?? ''))) {
         throttle_fail();
         usleep(500_000);
-        view_login('Неверный пароль.');
+        view_login(t('Wrong password.'));
     }
     @unlink(THROTTLE_FILE);
     session_regenerate_id(true);
@@ -791,14 +912,15 @@ function do_passwd(): never
     $old = (string)($_POST['old'] ?? '');
     $p1 = (string)($_POST['pass1'] ?? '');
     $p2 = (string)($_POST['pass2'] ?? '');
+    // в URL передаётся код ошибки, а не текст: текст переводится при показе
     if (!password_verify($old, (string)($cfg['password_hash'] ?? ''))) {
-        redirect(SELF_URL . '?err=' . rawurlencode('Текущий пароль указан неверно.'));
+        redirect(SELF_URL . '?err=badold');
     }
     if (mb_strlen($p1) < MIN_PASS_LEN) {
-        redirect(SELF_URL . '?err=' . rawurlencode('Новый пароль должен быть не короче ' . MIN_PASS_LEN . ' символов.'));
+        redirect(SELF_URL . '?err=short');
     }
     if ($p1 !== $p2) {
-        redirect(SELF_URL . '?err=' . rawurlencode('Новые пароли не совпадают.'));
+        redirect(SELF_URL . '?err=mismatch');
     }
     $cfg['password_hash'] = password_hash($p1, PASSWORD_DEFAULT);
     save_config($cfg);
@@ -813,23 +935,23 @@ function do_save(): never
 
     $edits = json_decode((string)($_POST['edits'] ?? ''), true);
     if (!is_array($edits)) {
-        json_out(['ok' => false, 'error' => 'Некорректные данные правок.'], 400);
+        json_out(['ok' => false, 'error' => t('Invalid edit data.')], 400);
     }
     $by = (string)($_POST['by'] ?? 'attr'); // attr — по атрибутам editable, ordinal — свободный режим
     if (!in_array($by, ['attr', 'ordinal'], true)) {
-        json_out(['ok' => false, 'error' => 'Некорректный способ адресации правок.'], 400);
+        json_out(['ok' => false, 'error' => t('Invalid edit addressing mode.')], 400);
     }
     $norm = [];
     foreach ($edits as $e) {
         if (!is_array($e)) {
-            json_out(['ok' => false, 'error' => 'Некорректные данные правок.'], 400);
+            json_out(['ok' => false, 'error' => t('Invalid edit data.')], 400);
         }
         $n = [];
         if ($by === 'ordinal') {
             if (!isset($e['tag'], $e['n'])
                 || !preg_match('/^[a-z][a-z0-9-]*$/i', (string)$e['tag'])
                 || (!is_int($e['n']) && !ctype_digit((string)$e['n']))) {
-                json_out(['ok' => false, 'error' => 'Некорректные данные правок.'], 400);
+                json_out(['ok' => false, 'error' => t('Invalid edit data.')], 400);
             }
             $n['tag'] = strtolower((string)$e['tag']);
             $n['n'] = (int)$e['n'];
@@ -849,7 +971,7 @@ function do_save(): never
     clearstatcache(true, $path);
     $clientMtime = (string)($_POST['mtime'] ?? '');
     if ($clientMtime !== '' && $clientMtime !== (string)filemtime($path)) {
-        json_out(['ok' => false, 'error' => 'Файл был изменён вне этого редактора. Перезагрузите страницу редактора, чтобы не затереть чужие правки.'], 409);
+        json_out(['ok' => false, 'error' => t('The file was changed outside this editor. Reload the editor page so as not to overwrite those changes.')], 409);
     }
 
     $src = (string)file_get_contents($path);
@@ -862,7 +984,7 @@ function do_save(): never
     if ($changed) {
         snapshot($file);
         if (!atomic_write($path, $res['html'])) {
-            json_out(['ok' => false, 'error' => 'Не удалось записать файл. Проверьте права на директорию.'], 500);
+            json_out(['ok' => false, 'error' => t('Could not write the file. Check the directory permissions.')], 500);
         }
     }
     clearstatcache(true, $path);
@@ -873,14 +995,14 @@ function do_upload(): never
 {
     check_csrf_json();
     if (!isset($_FILES['image']) || !is_array($_FILES['image'])) {
-        json_out(['ok' => false, 'error' => 'Файл не получен.'], 400);
+        json_out(['ok' => false, 'error' => t('No file received.')], 400);
     }
     $f = $_FILES['image'];
     if (($f['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
-        json_out(['ok' => false, 'error' => 'Ошибка загрузки (код ' . (int)$f['error'] . ').'], 400);
+        json_out(['ok' => false, 'error' => t('Upload error (code {code}).', ['code' => (int)$f['error']])], 400);
     }
     if ((int)$f['size'] > UPLOAD_MAX_BYTES) {
-        json_out(['ok' => false, 'error' => 'Файл больше ' . (UPLOAD_MAX_BYTES >> 20) . ' МБ.'], 400);
+        json_out(['ok' => false, 'error' => t('The file is larger than {n} MB.', ['n' => UPLOAD_MAX_BYTES >> 20])], 400);
     }
 
     $mimeToExt = [
@@ -893,12 +1015,12 @@ function do_upload(): never
     $finfo = new finfo(FILEINFO_MIME_TYPE);
     $mime = (string)$finfo->file($f['tmp_name']);
     if (!isset($mimeToExt[$mime])) {
-        json_out(['ok' => false, 'error' => 'Разрешены только изображения: JPEG, PNG, GIF, WebP, AVIF.'], 400);
+        json_out(['ok' => false, 'error' => t('Only images are allowed: JPEG, PNG, GIF, WebP, AVIF.')], 400);
     }
 
     $name = 'img_' . date('Ymd_His') . '_' . bin2hex(random_bytes(4)) . '.' . $mimeToExt[$mime];
     if (!move_uploaded_file($f['tmp_name'], UPLOADS_DIR . '/' . $name)) {
-        json_out(['ok' => false, 'error' => 'Не удалось сохранить файл. Проверьте права на uploads/.'], 500);
+        json_out(['ok' => false, 'error' => t('Could not save the file. Check the permissions of uploads/.')], 500);
     }
     // URL строится относительно редактируемого файла: странице из
     // поддиректории нужен префикс ../ до общей папки uploads в корне
@@ -919,14 +1041,14 @@ function do_mark(): never
 
     $marks = json_decode((string)($_POST['marks'] ?? ''), true);
     if (!is_array($marks)) {
-        json_out(['ok' => false, 'error' => 'Некорректные данные разметки.'], 400);
+        json_out(['ok' => false, 'error' => t('Invalid markup data.')], 400);
     }
     $norm = [];
     foreach ($marks as $mk) {
         if (!is_array($mk) || !isset($mk['tag'], $mk['n'])
             || !preg_match('/^[a-z][a-z0-9-]*$/i', (string)$mk['tag'])
             || (!is_int($mk['n']) && !ctype_digit((string)$mk['n']))) {
-            json_out(['ok' => false, 'error' => 'Некорректные данные разметки.'], 400);
+            json_out(['ok' => false, 'error' => t('Invalid markup data.')], 400);
         }
         $norm[] = ['tag' => strtolower((string)$mk['tag']), 'n' => (int)$mk['n']];
     }
@@ -934,7 +1056,7 @@ function do_mark(): never
     clearstatcache(true, $path);
     $clientMtime = (string)($_POST['mtime'] ?? '');
     if ($clientMtime !== '' && $clientMtime !== (string)filemtime($path)) {
-        json_out(['ok' => false, 'error' => 'Файл был изменён вне этого редактора. Перезагрузите страницу разметки.'], 409);
+        json_out(['ok' => false, 'error' => t('The file was changed outside this editor. Reload the markup page.')], 409);
     }
 
     $src = (string)file_get_contents($path);
@@ -946,7 +1068,7 @@ function do_mark(): never
     if ($changed) {
         snapshot($file);
         if (!atomic_write($path, $res['html'])) {
-            json_out(['ok' => false, 'error' => 'Не удалось записать файл. Проверьте права на директорию.'], 500);
+            json_out(['ok' => false, 'error' => t('Could not write the file. Check the directory permissions.')], 500);
         }
     }
     clearstatcache(true, $path);
@@ -959,14 +1081,14 @@ function do_source_save(): never
     $file = (string)($_POST['file'] ?? '');
     $path = resolve_file($file, true);
     if (!isset($_POST['content']) || !is_string($_POST['content'])) {
-        json_out(['ok' => false, 'error' => 'Нет содержимого.'], 400);
+        json_out(['ok' => false, 'error' => t('No content.')], 400);
     }
     $content = $_POST['content'];
 
     clearstatcache(true, $path);
     $clientMtime = (string)($_POST['mtime'] ?? '');
     if ($clientMtime !== '' && $clientMtime !== (string)filemtime($path)) {
-        json_out(['ok' => false, 'error' => 'Файл был изменён вне этого редактора. Скопируйте свои правки, перезагрузите страницу и повторите.'], 409);
+        json_out(['ok' => false, 'error' => t('The file was changed outside this editor. Copy your edits, reload the page and try again.')], 409);
     }
 
     $src = (string)file_get_contents($path);
@@ -974,7 +1096,7 @@ function do_source_save(): never
     if ($changed) {
         snapshot($file);
         if (!atomic_write($path, $content)) {
-            json_out(['ok' => false, 'error' => 'Не удалось записать файл. Проверьте права на директорию.'], 500);
+            json_out(['ok' => false, 'error' => t('Could not write the file. Check the directory permissions.')], 500);
         }
     }
     clearstatcache(true, $path);
@@ -991,7 +1113,7 @@ function do_restore(): never
 
     snapshot($file); // текущее состояние тоже сохраняем перед откатом
     if (!atomic_write(BASE_DIR . '/' . $file, (string)file_get_contents($vpath))) {
-        page_fail('Не удалось записать файл при откате.', 500);
+        page_fail(t('Could not write the file during the rollback.'), 500);
     }
     redirect(SELF_URL . '?versions=' . rawurlencode($file) . '&msg=restored');
 }
@@ -1001,11 +1123,13 @@ function do_restore(): never
 function layout(string $title, string $body): never
 {
     $t = e($title);
+    $lang = LANG;
+    $langs = lang_switch();
     header('Content-Type: text/html; charset=utf-8');
     header('X-Robots-Tag: noindex');
     echo <<<HTML
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="{$lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1047,6 +1171,11 @@ label { font-size: 14px; color: #374151; }
 .muted { color: #6b7280; font-size: 13px; }
 .topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
 .topbar form { margin: 0; }
+.langs { display: flex; justify-content: flex-end; gap: 6px; margin: -16px 0 12px;
+         font-size: 13px; color: #6b7280; }
+.langs a { color: #2563eb; text-decoration: none; }
+.langs a:hover { text-decoration: underline; }
+.langs strong { color: #111827; font-weight: 600; }
 .d-wrap { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; overflow-x: auto;
           padding: 8px 0; font: 12.5px/1.55 ui-monospace, "Cascadia Code", Consolas, monospace; }
 .d-line { display: grid; grid-template-columns: 3.2em 3.2em 1.1em 1fr; white-space: pre-wrap;
@@ -1063,6 +1192,7 @@ label { font-size: 14px; color: #374151; }
 </head>
 <body>
 <div class="wrap">
+{$langs}
 {$body}
 </div>
 </body>
@@ -1073,39 +1203,43 @@ HTML;
 
 function view_setup(string $error = ''): never
 {
+    $T = tr();
     $err = $error !== '' ? '<div class="msg msg-err">' . e($error) . '</div>' : '';
     $self = e(SELF_URL);
-    layout('Настройка редактора', <<<HTML
-<h1>Первый запуск редактора</h1>
+    $note = th('The password is stored as a hash in {file}. If you forget it, delete this file and set a new one.',
+        ['file' => '<code>lp-data/config.json</code>']);
+    layout(t('Editor setup'), <<<HTML
+<h1>{$T('First run of the editor')}</h1>
 {$err}
 <div class="card">
-  <p>Задайте пароль для входа в режим редактирования (минимум 8 символов).</p>
+  <p>{$T('Set a password for editing mode (at least {n} characters).', ['n' => MIN_PASS_LEN])}</p>
   <form method="post" action="{$self}">
     <input type="hidden" name="action" value="setup">
-    <label>Пароль</label>
+    <label>{$T('Password')}</label>
     <input type="password" name="pass1" required autofocus>
-    <label>Пароль ещё раз</label>
+    <label>{$T('Repeat password')}</label>
     <input type="password" name="pass2" required>
-    <button class="btn btn-primary" type="submit">Сохранить и войти</button>
+    <button class="btn btn-primary" type="submit">{$T('Save and log in')}</button>
   </form>
 </div>
-<p class="muted">Пароль хранится в виде хеша в <code>lp-data/config.json</code>. Забыли пароль — удалите этот файл и задайте новый.</p>
+<p class="muted">{$note}</p>
 HTML);
 }
 
 function view_login(string $error = ''): never
 {
+    $T = tr();
     $err = $error !== '' ? '<div class="msg msg-err">' . e($error) . '</div>' : '';
     $self = e(SELF_URL);
-    layout('Вход в редактор', <<<HTML
-<h1>Редактор лендинга</h1>
+    layout(t('Log in to the editor'), <<<HTML
+<h1>{$T('Landing page editor')}</h1>
 {$err}
 <div class="card">
   <form method="post" action="{$self}">
     <input type="hidden" name="action" value="login">
-    <label>Пароль</label>
+    <label>{$T('Password')}</label>
     <input type="password" name="password" required autofocus>
-    <button class="btn btn-primary" type="submit">Войти</button>
+    <button class="btn btn-primary" type="submit">{$T('Log in')}</button>
   </form>
 </div>
 HTML);
@@ -1113,131 +1247,149 @@ HTML);
 
 function view_dashboard(): never
 {
+    $T = tr();
     $self = e(SELF_URL);
     $csrf = e(csrf_token());
     $openFor = (string)($_GET['versions'] ?? '');
 
-    $flash = '';
     $msgs = [
-        'restored' => 'Версия восстановлена. Текущее состояние перед откатом тоже сохранено в версиях.',
-        'passwd'   => 'Пароль изменён.',
+        'restored' => t('The version has been restored. The state before the rollback was saved as a version too.'),
+        'passwd'   => t('Password changed.'),
     ];
-    if (isset($_GET['msg'], $msgs[$_GET['msg']])) {
-        $flash = '<div class="msg">' . e($msgs[$_GET['msg']]) . '</div>';
+    $errs = [
+        'badold'   => t('The current password is incorrect.'),
+        'short'    => t('The new password must be at least {n} characters long.', ['n' => MIN_PASS_LEN]),
+        'mismatch' => t('The new passwords do not match.'),
+    ];
+    $flash = '';
+    $msg = $_GET['msg'] ?? '';
+    if (is_string($msg) && isset($msgs[$msg])) {
+        $flash .= '<div class="msg">' . e($msgs[$msg]) . '</div>';
     }
-    if (!empty($_GET['err'])) {
-        $flash .= '<div class="msg msg-err">' . e((string)$_GET['err']) . '</div>';
+    $err = $_GET['err'] ?? '';
+    if (is_string($err) && isset($errs[$err])) {
+        $flash .= '<div class="msg msg-err">' . e($errs[$err]) . '</div>';
     }
 
     $cards = '';
     $files = list_html_files();
     if (!$files) {
-        $cards = '<div class="card">В этой директории нет HTML-файлов. Положите лендинг рядом с <code>' . $self . '</code>.</div>';
+        $cards = '<div class="card">'
+            . th('There are no HTML files in this directory. Put the landing page next to {file}.',
+                ['file' => '<code>' . $self . '</code>'])
+            . '</div>';
     }
     foreach ($files as $f) {
         $fe = e($f);
         $fu = e(rawurlencode($f));
         $fh = e(href_path($f));
-        $size = number_format((float)filesize(BASE_DIR . '/' . $f), 0, '', ' ');
-        $mtime = date('d.m.Y H:i', (int)filemtime(BASE_DIR . '/' . $f));
+        $size = e(fmt_size((int)filesize(BASE_DIR . '/' . $f)));
+        $mtime = $T('modified {date}', ['date' => fmt_date((int)filemtime(BASE_DIR . '/' . $f))]);
         $blocks = count_editable((string)file_get_contents(BASE_DIR . '/' . $f));
-        $blocksNote = $blocks > 0 ? 'блоков: ' . $blocks : 'без разметки — авторежим';
+        $blocksNote = $blocks > 0 ? $T('blocks: {n}', ['n' => $blocks]) : $T('no markup, free mode');
         $versions = list_versions_raw(versions_dir($f));
         $vcount = count($versions);
 
         $fid = 'cmp-' . substr(md5($f), 0, 8);
         $vrows = <<<HTML
 <tr>
-  <td><input type="radio" name="a" value="current" form="{$fid}" title="что было"></td>
-  <td><input type="radio" name="b" value="current" form="{$fid}" checked title="что стало"></td>
-  <td><strong>Текущий файл</strong></td>
-  <td class="muted">{$size} Б</td>
+  <td><input type="radio" name="a" value="current" form="{$fid}" title="{$T('before')}"></td>
+  <td><input type="radio" name="b" value="current" form="{$fid}" checked title="{$T('after')}"></td>
+  <td><strong>{$T('Current file')}</strong></td>
+  <td class="muted">{$size}</td>
   <td></td>
 </tr>
 HTML;
         foreach ($versions as $i => $v) {
             $ve = e($v);
             $vd = e(version_date($v));
-            $vsize = number_format((float)filesize(versions_dir($f) . '/' . $v), 0, '', ' ');
+            $vsize = e(fmt_size((int)filesize(versions_dir($f) . '/' . $v)));
             $ca = $i === 0 ? ' checked' : '';
+            // JSON-строка для confirm(): кавычки и апострофы в имени файла не ломают JS
+            $confirm = e((string)json_encode(
+                t('Restore {file} to the version of {date}?', ['file' => $f, 'date' => version_date($v)]),
+                JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
+            ));
             $vrows .= <<<HTML
 <tr>
-  <td><input type="radio" name="a" value="{$ve}" form="{$fid}"{$ca} title="что было"></td>
-  <td><input type="radio" name="b" value="{$ve}" form="{$fid}" title="что стало"></td>
-  <td><a href="{$self}?action=diff&file={$fu}&a={$ve}&b=current" title="Сравнить эту версию с текущим файлом">{$vd}</a></td>
-  <td class="muted">{$vsize} Б</td>
+  <td><input type="radio" name="a" value="{$ve}" form="{$fid}"{$ca} title="{$T('before')}"></td>
+  <td><input type="radio" name="b" value="{$ve}" form="{$fid}" title="{$T('after')}"></td>
+  <td><a href="{$self}?action=diff&file={$fu}&a={$ve}&b=current" title="{$T('Compare this version with the current file')}">{$vd}</a></td>
+  <td class="muted">{$vsize}</td>
   <td style="text-align:right; white-space:nowrap">
-    <a class="btn btn-sm" href="{$self}?action=preview&file={$fu}&ver={$ve}" target="_blank">Просмотр</a>
-    <form method="post" action="{$self}" onsubmit="return confirm('Откатить {$fe} к версии от {$vd}?')">
+    <a class="btn btn-sm" href="{$self}?action=preview&file={$fu}&ver={$ve}" target="_blank">{$T('Preview')}</a>
+    <form method="post" action="{$self}" onsubmit="return confirm({$confirm})">
       <input type="hidden" name="action" value="restore">
       <input type="hidden" name="csrf" value="{$csrf}">
       <input type="hidden" name="file" value="{$fe}">
       <input type="hidden" name="ver" value="{$ve}">
-      <button class="btn btn-sm btn-danger" type="submit">Восстановить</button>
+      <button class="btn btn-sm btn-danger" type="submit">{$T('Restore')}</button>
     </form>
   </td>
 </tr>
 HTML;
         }
         $vblock = $vcount === 0
-            ? '<p class="muted" style="margin:10px 0 0">Версий пока нет — они появляются при каждом сохранении.</p>'
-            : '<table><tr><th>было</th><th>стало</th><th>Версия <span style="font-weight:400">(клик — сравнить с текущим)</span></th><th>Размер</th><th></th></tr>'
+            ? '<p class="muted" style="margin:10px 0 0">' . $T('No versions yet. They appear on every save.') . '</p>'
+            : '<table><tr><th>' . $T('before') . '</th><th>' . $T('after') . '</th><th>' . $T('Version')
+              . ' <span style="font-weight:400">' . $T('(click to compare with the current file)') . '</span></th>'
+              . '<th>' . $T('Size') . '</th><th></th></tr>'
               . $vrows . '</table>'
               . '<form id="' . $fid . '" method="get" action="' . $self . '" style="margin-top:10px">'
               . '<input type="hidden" name="action" value="diff">'
               . '<input type="hidden" name="file" value="' . $fe . '">'
-              . '<button class="btn btn-sm" type="submit">🔀 Сравнить: было → стало</button></form>';
+              . '<button class="btn btn-sm" type="submit">' . $T('🔀 Compare: before → after') . '</button></form>';
         $open = ($openFor === $f && $vcount > 0) ? ' open' : '';
 
         $cards .= <<<HTML
 <div class="card">
   <div class="file-row">
     <span class="file-name">{$fe}</span>
-    <span class="file-meta">{$size} Б · изменён {$mtime} · {$blocksNote}</span>
-    <a class="btn" href="{$fh}" target="_blank">Открыть</a>
-    <a class="btn" href="{$self}?action=markup&file={$fu}">Разметить</a>
-    <a class="btn" href="{$self}?action=source&file={$fu}">Код</a>
-    <a class="btn btn-primary" href="{$self}?action=edit&file={$fu}">Редактировать</a>
+    <span class="file-meta">{$size} · {$mtime} · {$blocksNote}</span>
+    <a class="btn" href="{$fh}" target="_blank">{$T('Open')}</a>
+    <a class="btn" href="{$self}?action=markup&file={$fu}">{$T('Mark up')}</a>
+    <a class="btn" href="{$self}?action=source&file={$fu}">{$T('Code')}</a>
+    <a class="btn btn-primary" href="{$self}?action=edit&file={$fu}">{$T('Edit')}</a>
   </div>
   <details{$open}>
-    <summary>Версии ({$vcount})</summary>
+    <summary>{$T('Versions ({n})', ['n' => $vcount])}</summary>
     {$vblock}
   </details>
 </div>
 HTML;
     }
 
-    layout('Редактор лендинга', <<<HTML
+    $note = th('“Edit” works with any page: if blocks are marked with the {attr} attribute, those are edited; a page without markup opens in free mode, where the editor suggests blocks itself without writing anything to the file (a marked-up page can switch to it via the “All blocks” link). “Mark up” pins down the set of blocks in the file, “Code” edits the HTML source.',
+        ['attr' => '<code>editable</code>']);
+
+    layout(t('Landing page editor'), <<<HTML
 <div class="topbar">
-  <h1 style="margin:0">Редактор лендинга <small>HTML-файлы, включая поддиректории</small></h1>
+  <h1 style="margin:0">{$T('Landing page editor')} <small>{$T('HTML files, including subdirectories')}</small></h1>
   <form method="post" action="{$self}">
     <input type="hidden" name="action" value="logout">
     <input type="hidden" name="csrf" value="{$csrf}">
-    <button class="btn btn-sm" type="submit">Выйти</button>
+    <button class="btn btn-sm" type="submit">{$T('Log out')}</button>
   </form>
 </div>
 {$flash}
 {$cards}
 <div class="card">
   <details>
-    <summary>Сменить пароль</summary>
+    <summary>{$T('Change password')}</summary>
     <form method="post" action="{$self}" style="margin-top:12px; max-width:320px">
       <input type="hidden" name="action" value="passwd">
       <input type="hidden" name="csrf" value="{$csrf}">
-      <label>Текущий пароль</label>
+      <label>{$T('Current password')}</label>
       <input type="password" name="old" required>
-      <label>Новый пароль</label>
+      <label>{$T('New password')}</label>
       <input type="password" name="pass1" required>
-      <label>Новый пароль ещё раз</label>
+      <label>{$T('Repeat new password')}</label>
       <input type="password" name="pass2" required>
-      <button class="btn btn-primary" type="submit">Сменить</button>
+      <button class="btn btn-primary" type="submit">{$T('Change')}</button>
     </form>
   </details>
 </div>
-<p class="muted">«Редактировать» работает с любой страницей: если блоки размечены атрибутом
-<code>editable</code>, редактируются они; страницу без разметки редактор открывает в свободном
-режиме — сам предлагает блоки, ничего не записывая в файл (из размеченной страницы он доступен
-по ссылке «Все блоки»). «Разметить» закрепляет набор блоков в файле, «Код» — правка исходного HTML.</p>
+<p class="muted">{$note}</p>
 HTML);
 }
 
@@ -1268,14 +1420,14 @@ function view_preview(): never
     $ver = (string)($_GET['ver'] ?? '');
     $vpath = version_path($file, $ver, false);
 
+    $T = tr();
     $html = inject_base((string)file_get_contents($vpath), $file);
-    $date = e(version_date($ver));
     $back = e(self_href() . '?versions=' . rawurlencode($file));
     $banner = <<<HTML
 <div style="position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:2147483647;
 background:#111827;color:#f9fafb;padding:10px 16px;border-radius:12px;
 font:14px system-ui,sans-serif;box-shadow:0 10px 30px rgba(0,0,0,.35);white-space:nowrap">
-Просмотр версии от {$date} &nbsp;·&nbsp; <a href="{$back}" style="color:#93c5fd">к списку версий</a>
+{$T('Viewing the version of {date}', ['date' => version_date($ver)])} &nbsp;·&nbsp; <a href="{$back}" style="color:#93c5fd">{$T('back to versions')}</a>
 </div>
 HTML;
     $p = strripos($html, '</body>');
@@ -1294,10 +1446,10 @@ HTML;
 function diff_side(string $file, string $ver): array
 {
     if ($ver === '' || $ver === 'current') {
-        return [(string)file_get_contents(BASE_DIR . '/' . $file), 'текущий файл'];
+        return [(string)file_get_contents(BASE_DIR . '/' . $file), t('current file')];
     }
     $vpath = version_path($file, $ver, false);
-    return [(string)file_get_contents($vpath), 'версия от ' . version_date($ver)];
+    return [(string)file_get_contents($vpath), t('version of {date}', ['date' => version_date($ver)])];
 }
 
 /** Построчный diff. Возвращает список операций ['='|'-'|'+', строка]. */
@@ -1426,7 +1578,7 @@ function render_diff_html(array $ops): string
             continue;
         }
         if ($skipped > 0) {
-            $html .= '<div class="d-skip">⋯ пропущено одинаковых строк: ' . $skipped . '</div>';
+            $html .= '<div class="d-skip">' . e(t('⋯ identical lines skipped: {n}', ['n' => $skipped])) . '</div>';
             $skipped = 0;
         }
         $cls = $t === '-' ? 'd-del' : ($t === '+' ? 'd-add' : 'd-ctx');
@@ -1436,13 +1588,14 @@ function render_diff_html(array $ops): string
             . '</span><span class="d-text">' . e($line) . '</span></div>';
     }
     if ($skipped > 0) {
-        $html .= '<div class="d-skip">⋯ пропущено одинаковых строк: ' . $skipped . '</div>';
+        $html .= '<div class="d-skip">' . e(t('⋯ identical lines skipped: {n}', ['n' => $skipped])) . '</div>';
     }
     return $html;
 }
 
 function view_diff(): never
 {
+    $T = tr();
     $file = (string)($_GET['file'] ?? '');
     resolve_file($file, false);
     $a = (string)($_GET['a'] ?? 'current');
@@ -1459,10 +1612,13 @@ function view_diff(): never
         elseif ($t === '-') $del++;
     }
     $diffHtml = $identical
-        ? '<p class="muted" style="padding:14px 18px;margin:0">Содержимое идентично — различий нет.</p>'
+        ? '<p class="muted" style="padding:14px 18px;margin:0">' . $T('The contents are identical, no differences.') . '</p>'
         : render_diff_html($ops);
+    $stats = th('added: {add} · removed: {del}', [
+        'add' => '<b style="color:#065f46">+' . $add . '</b>',
+        'del' => '<b style="color:#991b1b">−' . $del . '</b>',
+    ]);
 
-    $fe = e($file);
     $fu = e(rawurlencode($file));
     $self = e(SELF_URL);
     $la = e($labelA);
@@ -1471,10 +1627,10 @@ function view_diff(): never
         . '&a=' . rawurlencode($b === '' ? 'current' : $b)
         . '&b=' . rawurlencode($a === '' ? 'current' : $a));
 
-    layout('Сравнение: ' . $file, <<<HTML
+    layout(t('Compare: {file}', ['file' => $file]), <<<HTML
 <div class="topbar">
-  <h1 style="margin:0">Сравнение: {$fe}</h1>
-  <a class="btn btn-sm" href="{$self}?versions={$fu}">← К версиям</a>
+  <h1 style="margin:0">{$T('Compare: {file}', ['file' => $file])}</h1>
+  <a class="btn btn-sm" href="{$self}?versions={$fu}">{$T('← Back to versions')}</a>
 </div>
 <div class="card" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
   <span>
@@ -1482,8 +1638,8 @@ function view_diff(): never
     →
     <span style="background:#ecfdf5;color:#065f46;padding:2px 10px;border-radius:6px">{$lb}</span>
   </span>
-  <span class="muted">добавлено: <b style="color:#065f46">+{$add}</b> · удалено: <b style="color:#991b1b">−{$del}</b></span>
-  <a class="btn btn-sm" href="{$swap}">⇄ Поменять местами</a>
+  <span class="muted">{$stats}</span>
+  <a class="btn btn-sm" href="{$swap}">{$T('⇄ Swap')}</a>
 </div>
 <div class="d-wrap">
 {$diffHtml}
@@ -1510,40 +1666,22 @@ function view_markup(): never
 
 function view_source(): never
 {
+    $T = tr();
     $file = (string)($_GET['file'] ?? '');
     $path = resolve_file($file, false);
-    $fe = e($file);
     $self = e(SELF_URL);
     $fu = e(rawurlencode($file));
     $src = e((string)file_get_contents($path));
-    $cfgJs = json_encode([
-        'file'     => $file,
-        'csrf'     => csrf_token(),
-        'mtime'    => (string)filemtime($path),
-        'endpoint' => SELF_URL,
-    ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
 
-    layout('Код: ' . $file, <<<HTML
-<div class="topbar">
-  <h1 style="margin:0">Код: {$fe}</h1>
-  <span>
-    <a class="btn btn-sm" href="{$self}">← Назад</a>
-    <a class="btn btn-sm" href="{$self}?action=markup&file={$fu}">Разметить</a>
-    <a class="btn btn-sm" href="{$self}?action=edit&file={$fu}">Визуальный редактор</a>
-  </span>
-</div>
-<div class="card">
-  <textarea id="lp-src" spellcheck="false" autocomplete="off" style="width:100%;height:calc(100vh - 280px);
-    min-height:320px;font:13px/1.5 ui-monospace,'Cascadia Code',Consolas,monospace;border:1px solid #d1d5db;
-    border-radius:8px;padding:12px;resize:vertical;white-space:pre;overflow:auto;color-scheme:light">{$src}</textarea>
-  <div style="display:flex;gap:12px;align-items:center;margin-top:12px;flex-wrap:wrap">
-    <button class="btn btn-primary" id="lp-save-btn" type="button">💾 Сохранить (Ctrl+S)</button>
-    <span class="muted" id="lp-src-status">Каждое сохранение создаёт версию — откат на главной странице.</span>
-  </div>
-</div>
-<script>
+    $script = <<<'JS'
 (function () {
-  var C = {$cfgJs};
+  var C = window.__LP_SRC;
+  var I18N = C.i18n || {};
+  function T(s, v) {
+    s = I18N[s] || s;
+    if (v) Object.keys(v).forEach(function (k) { s = s.split('{' + k + '}').join(String(v[k])); });
+    return s;
+  }
   var ta = document.getElementById('lp-src');
   var btn = document.getElementById('lp-save-btn');
   var st = document.getElementById('lp-src-status');
@@ -1551,7 +1689,7 @@ function view_source(): never
 
   ta.addEventListener('input', function () {
     dirty = true;
-    st.textContent = 'Есть несохранённые изменения';
+    st.textContent = T('Unsaved changes');
   });
   window.addEventListener('beforeunload', function (ev) {
     if (dirty) { ev.preventDefault(); ev.returnValue = ''; }
@@ -1565,6 +1703,7 @@ function view_source(): never
   });
   document.addEventListener('keydown', function (ev) {
     var k = ev.key.toLowerCase();
+    // второй вариант — та же клавиша в русской раскладке
     if ((ev.ctrlKey || ev.metaKey) && (k === 's' || k === 'ы')) {
       ev.preventDefault();
       save();
@@ -1573,7 +1712,7 @@ function view_source(): never
   btn.addEventListener('click', save);
 
   function save() {
-    st.textContent = 'Сохранение…';
+    st.textContent = T('Saving…');
     var body = new URLSearchParams();
     body.set('action', 'source_save');
     body.set('file', C.file);
@@ -1588,14 +1727,45 @@ function view_source(): never
     })
       .then(function (r) { return r.json(); })
       .then(function (j) {
-        if (!j.ok) throw new Error(j.error || 'Не удалось сохранить');
+        if (!j.ok) throw new Error(j.error || T('Could not save'));
         dirty = false;
         C.mtime = j.mtime;
-        st.textContent = j.changed ? 'Сохранено ✓ (создана версия)' : 'Изменений нет — сохранять нечего';
+        st.textContent = j.changed ? T('Saved ✓ (version created)') : T('No changes, nothing to save');
       })
-      .catch(function (e2) { st.textContent = 'Ошибка: ' + e2.message; });
+      .catch(function (e2) { st.textContent = T('Error: {msg}', { msg: e2.message }); });
   }
 })();
+JS;
+
+    $cfgJs = json_encode([
+        'file'     => $file,
+        'csrf'     => csrf_token(),
+        'mtime'    => (string)filemtime($path),
+        'endpoint' => SELF_URL,
+        'i18n'     => js_i18n($script),
+    ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
+
+    layout(t('Code: {file}', ['file' => $file]), <<<HTML
+<div class="topbar">
+  <h1 style="margin:0">{$T('Code: {file}', ['file' => $file])}</h1>
+  <span>
+    <a class="btn btn-sm" href="{$self}">{$T('← Back')}</a>
+    <a class="btn btn-sm" href="{$self}?action=markup&file={$fu}">{$T('Mark up')}</a>
+    <a class="btn btn-sm" href="{$self}?action=edit&file={$fu}">{$T('Visual editor')}</a>
+  </span>
+</div>
+<div class="card">
+  <textarea id="lp-src" spellcheck="false" autocomplete="off" style="width:100%;height:calc(100vh - 280px);
+    min-height:320px;font:13px/1.5 ui-monospace,'Cascadia Code',Consolas,monospace;border:1px solid #d1d5db;
+    border-radius:8px;padding:12px;resize:vertical;white-space:pre;overflow:auto;color-scheme:light">{$src}</textarea>
+  <div style="display:flex;gap:12px;align-items:center;margin-top:12px;flex-wrap:wrap">
+    <button class="btn btn-primary" id="lp-save-btn" type="button">{$T('💾 Save (Ctrl+S)')}</button>
+    <span class="muted" id="lp-src-status">{$T('Every save creates a version; roll back from the dashboard.')}</span>
+  </div>
+</div>
+<script>
+window.__LP_SRC = {$cfgJs};
+{$script}
 </script>
 HTML);
 }
@@ -1605,7 +1775,7 @@ HTML);
 function editor_inject(string $file, string $csrf, string $mtime, string $mode): string
 {
     $self = self_href(); // абсолютный путь: страница может содержать <base>
-    $cfg = json_encode([
+    $cfg = [
         'file'        => $file,
         'csrf'        => $csrf,
         'mtime'       => $mtime,
@@ -1615,12 +1785,18 @@ function editor_inject(string $file, string $csrf, string $mtime, string $mode):
         'versionsUrl' => $self . '?versions=' . rawurlencode($file),
         'markupUrl'   => $self . '?action=markup&file=' . rawurlencode($file),
         'editAllUrl'  => $self . '?action=edit&file=' . rawurlencode($file) . '&all=1',
-    ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
+    ];
 
     $runtime = <<<'JS'
 (function () {
   'use strict';
   var CFG = window.__LP_CFG;
+  var I18N = CFG.i18n || {};
+  function T(s, v) {
+    s = I18N[s] || s;
+    if (v) Object.keys(v).forEach(function (k) { s = s.split('{' + k + '}').join(String(v[k])); });
+    return s;
+  }
   var dirty = false;
   var saving = false;
 
@@ -1803,7 +1979,7 @@ function editor_inject(string $file, string $csrf, string $mtime, string $mode):
 
   function applyFmt(cmd, value) {
     if (!restoreSelection()) {
-      setStatus('Сначала поставьте курсор в редактируемый блок');
+      setStatus(T('Put the cursor in an editable block first'));
       return;
     }
     try { document.execCommand('styleWithCSS', false, false); } catch (e) {}
@@ -1829,9 +2005,9 @@ function editor_inject(string $file, string $csrf, string $mtime, string $mode):
 
   var status = document.createElement('span');
   status.id = 'lp-status';
-  status.textContent = all.length
-    ? (CFG.mode === 'free' ? 'Свободный режим · блоков: ' : 'Редактирование · блоков: ') + all.length
-    : 'Не нашлось редактируемых блоков';
+  status.textContent = !all.length ? T('No editable blocks found')
+    : CFG.mode === 'free' ? T('Free mode · blocks: {n}', { n: all.length })
+    : T('Editing · blocks: {n}', { n: all.length });
   bar.appendChild(status);
 
   function addBtn(label, title, onClick, cls) {
@@ -1858,50 +2034,50 @@ function editor_inject(string $file, string $csrf, string $mtime, string $mode):
   }
 
   addSep();
-  stateButtons.bold = addBtn('B', 'Жирный (Ctrl+B)',
+  stateButtons.bold = addBtn('B', T('Bold (Ctrl+B)'),
     function () { applyFmt('bold'); }, 'lp-fmt lp-b');
-  stateButtons.italic = addBtn('I', 'Курсив (Ctrl+I)',
+  stateButtons.italic = addBtn('I', T('Italic (Ctrl+I)'),
     function () { applyFmt('italic'); }, 'lp-fmt lp-i');
-  stateButtons.underline = addBtn('U', 'Подчёркнутый (Ctrl+U)',
+  stateButtons.underline = addBtn('U', T('Underline (Ctrl+U)'),
     function () { applyFmt('underline'); }, 'lp-fmt lp-u');
-  stateButtons.strikeThrough = addBtn('S', 'Зачёркнутый',
+  stateButtons.strikeThrough = addBtn('S', T('Strikethrough'),
     function () { applyFmt('strikeThrough'); }, 'lp-fmt lp-s');
-  addBtn('•', 'Маркированный список',
+  addBtn('•', T('Bulleted list'),
     function () { applyFmt('insertUnorderedList'); }, 'lp-fmt');
-  addBtn('1.', 'Нумерованный список',
+  addBtn('1.', T('Numbered list'),
     function () { applyFmt('insertOrderedList'); }, 'lp-fmt');
-  addBtn('🔗', 'Ссылка: выделите текст или поставьте курсор в ссылку (Ctrl+K)',
+  addBtn('🔗', T('Link: select text or put the cursor in a link (Ctrl+K)'),
     editLink, 'lp-fmt');
-  addBtn('🧹', 'Убрать форматирование с выделенного',
+  addBtn('🧹', T('Clear formatting of the selection'),
     function () { applyFmt('removeFormat'); }, 'lp-fmt');
-  addBtn('↶', 'Отменить (Ctrl+Z)',
+  addBtn('↶', T('Undo (Ctrl+Z)'),
     function () { applyFmt('undo'); }, 'lp-fmt');
-  addBtn('↷', 'Вернуть (Ctrl+Shift+Z)',
+  addBtn('↷', T('Redo (Ctrl+Shift+Z)'),
     function () { applyFmt('redo'); }, 'lp-fmt');
   addSep();
-  addBtn('💾 Сохранить', 'Сохранить изменения (Ctrl+S)', save, 'lp-primary');
-  addBtn('↺ Отменить всё', 'Перезагрузить страницу, отменив все несохранённые изменения', function () {
-    if (!dirty || confirm('Отменить все несохранённые изменения?')) {
+  addBtn(T('💾 Save'), T('Save changes (Ctrl+S)'), save, 'lp-primary');
+  addBtn(T('↺ Discard all'), T('Reload the page, discarding all unsaved changes'), function () {
+    if (!dirty || confirm(T('Discard all unsaved changes?'))) {
       dirty = false;
       location.reload();
     }
   });
-  addLink('🕘 Версии', CFG.versionsUrl);
+  addLink(T('🕘 Versions'), CFG.versionsUrl);
   if (CFG.mode === 'free') {
-    addLink('✏ Разметить', CFG.markupUrl); // закрепить набор блоков в файле
+    addLink(T('✏ Mark up'), CFG.markupUrl); // закрепить набор блоков в файле
   } else {
-    addLink('✚ Все блоки', CFG.editAllUrl); // свободный режим поверх разметки
+    addLink(T('✚ All blocks'), CFG.editAllUrl); // свободный режим поверх разметки
   }
-  addLink('✔ Готово', CFG.dashboard);
+  addLink(T('✔ Done'), CFG.dashboard);
   document.body.appendChild(bar);
 
   function setStatus(text) { status.textContent = text; }
-  function markDirty() { dirty = true; setStatus('Есть несохранённые изменения'); }
+  function markDirty() { dirty = true; setStatus(T('Unsaved changes')); }
 
   /* ---- ссылки: создание, правка, удаление ---- */
   function editLink() {
     if (!restoreSelection()) {
-      alert('Выделите текст в редактируемом блоке или поставьте курсор внутрь ссылки.');
+      alert(T('Select text in an editable block or put the cursor inside a link.'));
       return;
     }
     var sel = document.getSelection();
@@ -1910,35 +2086,36 @@ function editor_inject(string $file, string $csrf, string $mtime, string $mode):
     var a = n && n.closest ? n.closest('a') : null;
 
     if (a && a.closest('[editable]')) {
-      var v = prompt('Адрес ссылки (пустое значение — убрать ссылку):', a.getAttribute('href') || '');
+      var v = prompt(T('Link address (an empty value removes the link):'), a.getAttribute('href') || '');
       if (v === null) return;
       if (v === '') {
         if (a.hasAttribute('editable')) {
-          alert('Этот элемент сам является ссылкой — убрать её нельзя, можно только сменить адрес.');
+          alert(T('This element is a link itself: it cannot be removed, only its address can be changed.'));
           return;
         }
         while (a.firstChild) a.parentNode.insertBefore(a.firstChild, a);
         a.remove();
-        setStatus('Ссылка убрана (не забудьте сохранить)');
+        markDirty();
+        setStatus(T('Link removed (remember to save)'));
       } else {
         a.setAttribute('href', v);
-        setStatus('Ссылка изменена (не забудьте сохранить)');
+        markDirty();
+        setStatus(T('Link changed (remember to save)'));
       }
-      markDirty();
       return;
     }
 
     if (sel.isCollapsed) {
-      alert('Чтобы создать ссылку, сначала выделите текст.');
+      alert(T('To create a link, select some text first.'));
       return;
     }
     var range = sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
-    var v2 = prompt('Адрес ссылки:', 'https://');
+    var v2 = prompt(T('Link address:'), 'https://');
     if (!v2 || v2 === 'https://') return;
     if (range) { sel.removeAllRanges(); sel.addRange(range); }
     document.execCommand('createLink', false, v2);
     markDirty();
-    setStatus('Ссылка добавлена (не забудьте сохранить)');
+    setStatus(T('Link added (remember to save)'));
   }
 
   /* ---- замена изображений ---- */
@@ -1954,17 +2131,17 @@ function editor_inject(string $file, string $csrf, string $mtime, string $mode):
       fd.append('csrf', CFG.csrf);
       fd.append('file', CFG.file);
       fd.append('image', f);
-      setStatus('Загрузка изображения…');
+      setStatus(T('Uploading image…'));
       fetch(CFG.endpoint, { method: 'POST', body: fd, credentials: 'same-origin' })
         .then(function (r) { return r.json(); })
         .then(function (j) {
-          if (!j.ok) throw new Error(j.error || 'Ошибка загрузки');
+          if (!j.ok) throw new Error(j.error || T('Upload failed'));
           img.setAttribute('src', j.url);
           markDirty();
-          setStatus('Изображение заменено (не забудьте сохранить)');
+          setStatus(T('Image replaced (remember to save)'));
         })
         .catch(function (e2) {
-          setStatus('Ошибка загрузки');
+          setStatus(T('Upload failed'));
           alert(e2.message);
         });
     };
@@ -2001,7 +2178,7 @@ function editor_inject(string $file, string $csrf, string $mtime, string $mode):
   function save() {
     if (saving) return;
     saving = true;
-    setStatus('Сохранение…');
+    setStatus(T('Saving…'));
     var body = new URLSearchParams();
     body.set('action', 'save');
     body.set('file', CFG.file);
@@ -2017,7 +2194,7 @@ function editor_inject(string $file, string $csrf, string $mtime, string $mode):
     })
       .then(function (r) { return r.json(); })
       .then(function (j) {
-        if (!j.ok) throw new Error(j.error || 'Не удалось сохранить');
+        if (!j.ok) throw new Error(j.error || T('Could not save'));
         dirty = false;
         CFG.mtime = j.mtime;
         if (CFG.mode === 'free') {
@@ -2025,17 +2202,19 @@ function editor_inject(string $file, string $csrf, string $mtime, string $mode):
           // иначе добавленные при правке теги сместили бы адресацию
           top.forEach(function (el) { ordinals.set(el, ordinalOf(el)); });
         }
-        setStatus(j.changed ? 'Сохранено ✓ (создана версия)' : 'Изменений нет — сохранять нечего');
+        setStatus(j.changed ? T('Saved ✓ (version created)') : T('No changes, nothing to save'));
       })
       .catch(function (e2) {
-        setStatus('Ошибка сохранения');
-        alert('Ошибка сохранения: ' + e2.message);
+        setStatus(T('Save failed'));
+        alert(T('Save failed: {msg}', { msg: e2.message }));
       })
       .finally(function () { saving = false; });
   }
 })();
 JS;
 
+    $cfg = json_encode($cfg + ['i18n' => js_i18n($runtime)],
+        JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
     return "\n<script data-lp-editor>\nwindow.__LP_CFG = {$cfg};\n{$runtime}\n</script>\n";
 }
 
@@ -2044,19 +2223,25 @@ JS;
 function markup_inject(string $file, string $csrf, string $mtime): string
 {
     $self = self_href(); // абсолютный путь: страница может содержать <base>
-    $cfg = json_encode([
+    $cfg = [
         'file'      => $file,
         'csrf'      => $csrf,
         'mtime'     => $mtime,
         'endpoint'  => $self,
         'dashboard' => $self,
         'editUrl'   => $self . '?action=edit&file=' . rawurlencode($file),
-    ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
+    ];
 
     $runtime = <<<'JS'
 (function () {
   'use strict';
   var CFG = window.__LP_CFG;
+  var I18N = CFG.i18n || {};
+  function T(s, v) {
+    s = I18N[s] || s;
+    if (v) Object.keys(v).forEach(function (k) { s = s.split('{' + k + '}').join(String(v[k])); });
+    return s;
+  }
   var touched = false;
 
   var style = document.createElement('style');
@@ -2159,22 +2344,22 @@ function markup_inject(string $file, string $csrf, string $mtime): string
     return a;
   }
 
-  addBtn('💾 Сохранить разметку', 'Записать атрибуты editable в файл (создаётся версия)', saveMarks, 'lp-primary');
-  addBtn('⚡ Авто', 'Автоматически предложить блоки заново', function () {
+  addBtn(T('💾 Save markup'), T('Write the editable attributes to the file (a version is created)'), saveMarks, 'lp-primary');
+  addBtn(T('⚡ Auto'), T('Suggest blocks automatically again'), function () {
     touched = true;
     autoSelect();
     update();
   });
-  addBtn('∅ Снять всё', 'Убрать выбор со всех блоков', function () {
+  addBtn(T('∅ Clear all'), T('Deselect all blocks'), function () {
     touched = true;
     clearAll();
     update();
   });
-  addLink('↩ Отмена', CFG.dashboard);
+  addLink(T('↩ Cancel'), CFG.dashboard);
   document.body.appendChild(bar);
 
   function update() {
-    status.textContent = 'Разметка: кликайте по блокам · выбрано: ' + selected.length;
+    status.textContent = T('Markup: click blocks to toggle · selected: {n}', { n: selected.length });
   }
 
   /* ---- стартовое состояние ---- */
@@ -2216,7 +2401,7 @@ function markup_inject(string $file, string $csrf, string $mtime): string
   }
 
   function saveMarks() {
-    status.textContent = 'Сохранение…';
+    status.textContent = T('Saving…');
     var body = new URLSearchParams();
     body.set('action', 'mark');
     body.set('file', CFG.file);
@@ -2231,17 +2416,208 @@ function markup_inject(string $file, string $csrf, string $mtime): string
     })
       .then(function (r) { return r.json(); })
       .then(function (j) {
-        if (!j.ok) throw new Error(j.error || 'Не удалось сохранить разметку');
+        if (!j.ok) throw new Error(j.error || T('Could not save the markup'));
         touched = false;
         location.href = CFG.editUrl; // сразу открываем режим редактирования
       })
       .catch(function (e2) {
         update();
-        alert('Ошибка: ' + e2.message);
+        alert(T('Error: {msg}', { msg: e2.message }));
       });
   }
 })();
 JS;
 
+    $cfg = json_encode($cfg + ['i18n' => js_i18n($runtime)],
+        JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
     return "\n<script data-lp-editor>\nwindow.__LP_CFG = {$cfg};\n{$runtime}\n</script>\n";
+}
+
+/* ============================== Переводы ============================== */
+/*
+ * Русский словарь: ключ — английская строка из кода. Чтобы добавить язык,
+ * впишите его в LANGS и заведите такой же словарь (и ветку в t()).
+ */
+
+function ru_strings(): array
+{
+    static $dict = null;
+    return $dict ??= [
+        // общее
+        '← Back' => '← Назад',
+        '{n} B' => '{n} Б',
+        'Session expired. Please log in again.' => 'Сессия истекла. Войдите заново.',
+        'Invalid CSRF token. Reload the page and try again.' => 'Недействительный CSRF-токен. Обновите страницу и повторите.',
+        'Invalid CSRF token. Reload the page.' => 'Недействительный CSRF-токен. Обновите страницу.',
+        'Invalid file name.' => 'Некорректное имя файла.',
+        'Only .html/.htm files can be edited.' => 'Редактировать можно только .html/.htm файлы.',
+        'This is the editor service directory.' => 'Это служебная директория редактора.',
+        'File not found: {file}' => 'Файл не найден: {file}',
+        'Invalid version name.' => 'Некорректное имя версии.',
+        'Version not found.' => 'Версия не найдена.',
+
+        // сохранение и патчинг
+        'The page structure has changed: the file on disk has more editable elements than the editor. Reload the editor page.'
+            => 'Структура страницы изменилась: на диске больше editable-элементов, чем в редакторе. Перезагрузите страницу редактора.',
+        'Closing tag </{tag}> not found for editable element #{n}. All editable elements must have an explicit closing tag.'
+            => 'Не найден закрывающий тег </{tag}> для editable-элемента №{n}. Все editable-элементы должны иметь явный закрывающий тег.',
+        'The page structure has changed: the editor has more editable elements than the file on disk. Reload the editor page.'
+            => 'Структура страницы изменилась: в редакторе больше editable-элементов, чем на диске. Перезагрузите страницу редактора.',
+        'Elements not found in the file: {list}. These blocks may be created by the page JavaScript and cannot be marked up; add the editable attribute manually in the code editor.'
+            => 'Не удалось найти в файле элементы: {list}. Возможно, эти блоки создаёт JavaScript страницы — их нельзя разметить; добавьте атрибут editable вручную через редактор кода.',
+        'Closing tag </{tag}> not found for block {key}.' => 'Не найден закрывающий тег </{tag}> для блока {key}.',
+        'Blocks not found in the file: {list}. The page may be modified by JavaScript. Reload the editor.'
+            => 'Не удалось найти в файле блоки: {list}. Возможно, страницу изменяет JavaScript. Перезагрузите редактор.',
+        'Editable blocks overlap. Reload the editor.' => 'Редактируемые блоки пересекаются. Перезагрузите редактор.',
+        'Invalid edit data.' => 'Некорректные данные правок.',
+        'Invalid edit addressing mode.' => 'Некорректный способ адресации правок.',
+        'Invalid markup data.' => 'Некорректные данные разметки.',
+        'No content.' => 'Нет содержимого.',
+        'The file was changed outside this editor. Reload the editor page so as not to overwrite those changes.'
+            => 'Файл был изменён вне этого редактора. Перезагрузите страницу редактора, чтобы не затереть чужие правки.',
+        'The file was changed outside this editor. Reload the markup page.'
+            => 'Файл был изменён вне этого редактора. Перезагрузите страницу разметки.',
+        'The file was changed outside this editor. Copy your edits, reload the page and try again.'
+            => 'Файл был изменён вне этого редактора. Скопируйте свои правки, перезагрузите страницу и повторите.',
+        'Could not write the file. Check the directory permissions.' => 'Не удалось записать файл. Проверьте права на директорию.',
+        'Could not write the file during the rollback.' => 'Не удалось записать файл при откате.',
+
+        // загрузка картинок
+        'No file received.' => 'Файл не получен.',
+        'Upload error (code {code}).' => 'Ошибка загрузки (код {code}).',
+        'The file is larger than {n} MB.' => 'Файл больше {n} МБ.',
+        'Only images are allowed: JPEG, PNG, GIF, WebP, AVIF.' => 'Разрешены только изображения: JPEG, PNG, GIF, WebP, AVIF.',
+        'Could not save the file. Check the permissions of uploads/.' => 'Не удалось сохранить файл. Проверьте права на uploads/.',
+
+        // вход и пароль
+        'Editor setup' => 'Настройка редактора',
+        'First run of the editor' => 'Первый запуск редактора',
+        'Set a password for editing mode (at least {n} characters).' => 'Задайте пароль для входа в режим редактирования (минимум {n} символов).',
+        'Password' => 'Пароль',
+        'Repeat password' => 'Пароль ещё раз',
+        'Save and log in' => 'Сохранить и войти',
+        'The password is stored as a hash in {file}. If you forget it, delete this file and set a new one.'
+            => 'Пароль хранится в виде хеша в {file}. Забыли пароль — удалите этот файл и задайте новый.',
+        'The password must be at least {n} characters long.' => 'Пароль должен быть не короче {n} символов.',
+        'Passwords do not match.' => 'Пароли не совпадают.',
+        'Log in to the editor' => 'Вход в редактор',
+        'Log in' => 'Войти',
+        'Log out' => 'Выйти',
+        'Wrong password.' => 'Неверный пароль.',
+        'Too many failed attempts. Wait a minute and try again.' => 'Слишком много неудачных попыток. Подождите минуту и попробуйте снова.',
+        'Change password' => 'Сменить пароль',
+        'Current password' => 'Текущий пароль',
+        'New password' => 'Новый пароль',
+        'Repeat new password' => 'Новый пароль ещё раз',
+        'Change' => 'Сменить',
+        'Password changed.' => 'Пароль изменён.',
+        'The current password is incorrect.' => 'Текущий пароль указан неверно.',
+        'The new password must be at least {n} characters long.' => 'Новый пароль должен быть не короче {n} символов.',
+        'The new passwords do not match.' => 'Новые пароли не совпадают.',
+
+        // панель
+        'Landing page editor' => 'Редактор лендинга',
+        'HTML files, including subdirectories' => 'HTML-файлы, включая поддиректории',
+        'There are no HTML files in this directory. Put the landing page next to {file}.'
+            => 'В этой директории нет HTML-файлов. Положите лендинг рядом с {file}.',
+        'modified {date}' => 'изменён {date}',
+        'blocks: {n}' => 'блоков: {n}',
+        'no markup, free mode' => 'без разметки — свободный режим',
+        'Open' => 'Открыть',
+        'Mark up' => 'Разметить',
+        'Code' => 'Код',
+        'Edit' => 'Редактировать',
+        '“Edit” works with any page: if blocks are marked with the {attr} attribute, those are edited; a page without markup opens in free mode, where the editor suggests blocks itself without writing anything to the file (a marked-up page can switch to it via the “All blocks” link). “Mark up” pins down the set of blocks in the file, “Code” edits the HTML source.'
+            => '«Редактировать» работает с любой страницей: если блоки размечены атрибутом {attr}, редактируются они; страницу без разметки редактор открывает в свободном режиме — сам предлагает блоки, ничего не записывая в файл (из размеченной страницы он доступен по ссылке «Все блоки»). «Разметить» закрепляет набор блоков в файле, «Код» — правка исходного HTML.',
+
+        // версии и сравнение
+        'Versions ({n})' => 'Версии ({n})',
+        'No versions yet. They appear on every save.' => 'Версий пока нет — они появляются при каждом сохранении.',
+        'before' => 'было',
+        'after' => 'стало',
+        'Version' => 'Версия',
+        '(click to compare with the current file)' => '(клик — сравнить с текущим)',
+        'Size' => 'Размер',
+        'Current file' => 'Текущий файл',
+        'Compare this version with the current file' => 'Сравнить эту версию с текущим файлом',
+        'Preview' => 'Просмотр',
+        'Restore' => 'Восстановить',
+        'Restore {file} to the version of {date}?' => 'Откатить {file} к версии от {date}?',
+        'The version has been restored. The state before the rollback was saved as a version too.'
+            => 'Версия восстановлена. Текущее состояние перед откатом тоже сохранено в версиях.',
+        '🔀 Compare: before → after' => '🔀 Сравнить: было → стало',
+        'Viewing the version of {date}' => 'Просмотр версии от {date}',
+        'back to versions' => 'к списку версий',
+        'Compare: {file}' => 'Сравнение: {file}',
+        '← Back to versions' => '← К версиям',
+        'current file' => 'текущий файл',
+        'version of {date}' => 'версия от {date}',
+        'added: {add} · removed: {del}' => 'добавлено: {add} · удалено: {del}',
+        '⇄ Swap' => '⇄ Поменять местами',
+        '⋯ identical lines skipped: {n}' => '⋯ пропущено одинаковых строк: {n}',
+        'The contents are identical, no differences.' => 'Содержимое идентично — различий нет.',
+
+        // редактор кода
+        'Code: {file}' => 'Код: {file}',
+        'Visual editor' => 'Визуальный редактор',
+        '💾 Save (Ctrl+S)' => '💾 Сохранить (Ctrl+S)',
+        'Every save creates a version; roll back from the dashboard.' => 'Каждое сохранение создаёт версию — откат на главной странице.',
+
+        // панель редактирования на странице
+        'No editable blocks found' => 'Не нашлось редактируемых блоков',
+        'Free mode · blocks: {n}' => 'Свободный режим · блоков: {n}',
+        'Editing · blocks: {n}' => 'Редактирование · блоков: {n}',
+        'Put the cursor in an editable block first' => 'Сначала поставьте курсор в редактируемый блок',
+        'Bold (Ctrl+B)' => 'Жирный (Ctrl+B)',
+        'Italic (Ctrl+I)' => 'Курсив (Ctrl+I)',
+        'Underline (Ctrl+U)' => 'Подчёркнутый (Ctrl+U)',
+        'Strikethrough' => 'Зачёркнутый',
+        'Bulleted list' => 'Маркированный список',
+        'Numbered list' => 'Нумерованный список',
+        'Link: select text or put the cursor in a link (Ctrl+K)' => 'Ссылка: выделите текст или поставьте курсор в ссылку (Ctrl+K)',
+        'Clear formatting of the selection' => 'Убрать форматирование с выделенного',
+        'Undo (Ctrl+Z)' => 'Отменить (Ctrl+Z)',
+        'Redo (Ctrl+Shift+Z)' => 'Вернуть (Ctrl+Shift+Z)',
+        '💾 Save' => '💾 Сохранить',
+        'Save changes (Ctrl+S)' => 'Сохранить изменения (Ctrl+S)',
+        '↺ Discard all' => '↺ Отменить всё',
+        'Reload the page, discarding all unsaved changes' => 'Перезагрузить страницу, отменив все несохранённые изменения',
+        'Discard all unsaved changes?' => 'Отменить все несохранённые изменения?',
+        '🕘 Versions' => '🕘 Версии',
+        '✏ Mark up' => '✏ Разметить',
+        '✚ All blocks' => '✚ Все блоки',
+        '✔ Done' => '✔ Готово',
+        'Unsaved changes' => 'Есть несохранённые изменения',
+        'Select text in an editable block or put the cursor inside a link.'
+            => 'Выделите текст в редактируемом блоке или поставьте курсор внутрь ссылки.',
+        'Link address (an empty value removes the link):' => 'Адрес ссылки (пустое значение — убрать ссылку):',
+        'This element is a link itself: it cannot be removed, only its address can be changed.'
+            => 'Этот элемент сам является ссылкой — убрать её нельзя, можно только сменить адрес.',
+        'Link removed (remember to save)' => 'Ссылка убрана (не забудьте сохранить)',
+        'Link changed (remember to save)' => 'Ссылка изменена (не забудьте сохранить)',
+        'To create a link, select some text first.' => 'Чтобы создать ссылку, сначала выделите текст.',
+        'Link address:' => 'Адрес ссылки:',
+        'Link added (remember to save)' => 'Ссылка добавлена (не забудьте сохранить)',
+        'Uploading image…' => 'Загрузка изображения…',
+        'Upload failed' => 'Ошибка загрузки',
+        'Image replaced (remember to save)' => 'Изображение заменено (не забудьте сохранить)',
+        'Saving…' => 'Сохранение…',
+        'Could not save' => 'Не удалось сохранить',
+        'Saved ✓ (version created)' => 'Сохранено ✓ (создана версия)',
+        'No changes, nothing to save' => 'Изменений нет — сохранять нечего',
+        'Save failed' => 'Ошибка сохранения',
+        'Save failed: {msg}' => 'Ошибка сохранения: {msg}',
+        'Error: {msg}' => 'Ошибка: {msg}',
+
+        // режим разметки
+        '💾 Save markup' => '💾 Сохранить разметку',
+        'Write the editable attributes to the file (a version is created)' => 'Записать атрибуты editable в файл (создаётся версия)',
+        '⚡ Auto' => '⚡ Авто',
+        'Suggest blocks automatically again' => 'Автоматически предложить блоки заново',
+        '∅ Clear all' => '∅ Снять всё',
+        'Deselect all blocks' => 'Убрать выбор со всех блоков',
+        '↩ Cancel' => '↩ Отмена',
+        'Markup: click blocks to toggle · selected: {n}' => 'Разметка: кликайте по блокам · выбрано: {n}',
+        'Could not save the markup' => 'Не удалось сохранить разметку',
+    ];
 }

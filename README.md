@@ -7,9 +7,6 @@ images and links are edited right on the page, and every save creates a version
 you can roll back to. No database, no dependencies, no user accounts — just one
 password.
 
-> The editor's interface is currently in Russian. Button names below are given
-> in English with the original Russian label in parentheses.
-
 ## Features
 
 - **Edit right on the page**: text, images, links. A formatting toolbar
@@ -25,6 +22,8 @@ password.
   stays byte-for-byte identical.
 - **Subdirectories**: every HTML file of the site is editable, not just the
   ones in the root.
+- **English and Russian interface**: picked from the browser settings and
+  switchable on any admin page.
 
 ## Quick start
 
@@ -57,8 +56,7 @@ page without any markup.
    ```
 
    Markup is not required: the editor opens such a page in free mode, and the
-   **Mark up** (*«Разметить»*) button in the admin panel helps pin down the set
-   of blocks.
+   **Mark up** button in the admin panel helps pin down the set of blocks.
 
 3. Open `https://your-site/editor.php` — on the first run the editor asks you to
    set a password (stored as a hash in `lp-data/config.json`).
@@ -71,7 +69,10 @@ remains plain static HTML served without PHP.
 
 - **Dashboard** (`editor.php`): HTML files in the directory and its
   subdirectories, their versions, password change.
-- **Edit** (*«Редактировать»*) opens the page in editing mode: editable blocks
+- **Language**: the interface follows the browser language (Russian for
+  Russian-speaking browsers, English otherwise). The English · Русский switch at
+  the top of every admin page overrides it; the choice is remembered in a cookie.
+- **Edit** opens the page in editing mode: editable blocks
   are outlined with a dashed line, text is edited on click, an image is replaced
   by clicking on it (uploads go to `uploads/`). The toolbar provides bold,
   italic, underline, strikethrough, lists, links (create, change, remove —
@@ -81,25 +82,24 @@ remains plain static HTML served without PHP.
   A page **without markup** opens in **free mode**: the editor finds text blocks
   and images itself and makes them editable — nothing needs to be set up or
   written to the file. For a marked-up page, free mode is available via the
-  **All blocks** (*«Все блоки»*) link on the editor toolbar (or `&all=1` in the
-  URL) — handy when you need to fix a block that has no attribute.
-- **Mark up** (*«Разметить»*) works with any page, including pages that were
-  never prepared for editing: the editor heuristically suggests text blocks and
-  images (they get highlighted), you add or remove blocks by clicking on the
-  page, and **Save markup** (*«Сохранить разметку»*) writes the `editable`
-  attributes into the HTML file (with a version snapshot, so the markup is easy
-  to roll back). Entering the mode again lets you change the markup — deselected
-  blocks lose the attribute.
-- **Code** (*«Код»*) opens the HTML source editor right in the admin panel: full
-  file editing, `Ctrl+S`, conflict protection and the same versioning. Also
-  handy for placing `editable` by hand where the heuristic falls short.
-- **Versions** (*«Версии»*): on every save (including markup and source edits)
+  **All blocks** link on the editor toolbar (or `&all=1` in the URL) — handy
+  when you need to fix a block that has no attribute.
+- **Mark up** works with any page, including pages that were never prepared
+  for editing: the editor heuristically suggests text blocks and images (they
+  get highlighted), you add or remove blocks by clicking on the page, and
+  **Save markup** writes the `editable` attributes into the HTML file (with a
+  version snapshot, so the markup is easy to roll back). Entering the mode again
+  lets you change the markup — deselected blocks lose the attribute.
+- **Code** opens the HTML source editor right in the admin panel: full file
+  editing, `Ctrl+S`, conflict protection and the same versioning. Also handy
+  for placing `editable` by hand where the heuristic falls short.
+- **Versions**: on every save (including markup and source edits)
   the previous state of the file goes to `lp-data/versions/<file>/` (up to 50
   versions are kept). Any version can be previewed and restored; before a
   rollback the current state is saved as a version too.
 - **Version comparison**: in the version list pick two points in the "before" /
-  "after" (*«было» / «стало»*) columns, the current file included, and press
-  **Compare** (*«Сравнить: было → стало»*).
+  "after" columns, the current file included, and press
+  **Compare: before → after**.
   A line-by-line diff opens with line numbers: removed lines in red, added in
   green, unchanged stretches collapsed. Clicking a version's date compares it
   with the current file right away.
@@ -114,6 +114,9 @@ attribute; in free mode, by a "tag name + ordinal number in the document" pair
 (the numbers are captured on load and recalculated after every save). If the
 file on disk changed while the editor was open, saving is blocked so that
 someone else's edits are not overwritten.
+
+Interface strings are written in English right in the code; the Russian
+translations live in the `ru_strings()` dictionary at the end of `editor.php`.
 
 ## Limitations
 
