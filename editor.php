@@ -24,6 +24,7 @@ const LOCK_SECONDS     = 60;               // длительность блок�
 const UPLOAD_MAX_BYTES = 10 * 1024 * 1024; // лимит загружаемой картинки
 const LANGS            = ['en' => 'English', 'ru' => 'Русский']; // языки интерфейса
 const LANG_COOKIE      = 'lp_lang';
+const REPO_URL         = 'https://github.com/toliklunev/html-editor';
 
 define('BASE_DIR', __DIR__);
 define('DATA_DIR', BASE_DIR . '/lp-data');
@@ -1163,6 +1164,9 @@ function layout(string $title, string $body): void
     $t = e($title);
     $lang = LANG;
     $langs = lang_switch();
+    $repo = th('{link} on GitHub', [
+        'link' => '<a href="' . e(REPO_URL) . '" target="_blank" rel="noopener">html-editor</a>',
+    ]);
     header('Content-Type: text/html; charset=utf-8');
     header('X-Robots-Tag: noindex');
     echo <<<HTML
@@ -1214,6 +1218,8 @@ label { font-size: 14px; color: #374151; }
 .langs a { color: #2563eb; text-decoration: none; }
 .langs a:hover { text-decoration: underline; }
 .langs strong { color: #111827; font-weight: 600; }
+.foot { margin-top: 36px; text-align: center; font-size: 12px; color: #9ca3af; }
+.foot a { color: #6b7280; }
 .d-wrap { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; overflow-x: auto;
           padding: 8px 0; font: 12.5px/1.55 ui-monospace, "Cascadia Code", Consolas, monospace; }
 .d-line { display: grid; grid-template-columns: 3.2em 3.2em 1.1em 1fr; white-space: pre-wrap;
@@ -1232,6 +1238,7 @@ label { font-size: 14px; color: #374151; }
 <div class="wrap">
 {$langs}
 {$body}
+<footer class="foot">{$repo}</footer>
 </div>
 </body>
 </html>
@@ -2491,6 +2498,7 @@ function ru_strings(): array
     return $dict = [
         // общее
         '← Back' => '← Назад',
+        '{link} on GitHub' => '{link} на GitHub',
         '{n} B' => '{n} Б',
         'Session expired. Please log in again.' => 'Сессия истекла. Войдите заново.',
         'Invalid CSRF token. Reload the page and try again.' => 'Недействительный CSRF-токен. Обновите страницу и повторите.',
