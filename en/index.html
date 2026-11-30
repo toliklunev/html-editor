@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Seafoam — ceramics studio</title>
+<style>
+  :root {
+    --accent: #0e7490;
+    --accent-dark: #155e75;
+    --ink: #1c1917;
+    --muted: #57534e;
+    --bg-soft: #fafaf9;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    color: var(--ink);
+    font: 17px/1.65 Georgia, "Times New Roman", serif;
+    background: #fff;
+  }
+  h1, h2, h3 { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; line-height: 1.2; }
+  .container { max-width: 960px; margin: 0 auto; padding: 0 20px; }
+
+  header {
+    background: linear-gradient(160deg, #ecfeff 0%, #cffafe 55%, #a5f3fc 100%);
+    padding: 90px 0 100px;
+    text-align: center;
+  }
+  header h1 { font-size: 44px; margin: 0 0 18px; }
+  header p.lead { font-size: 21px; color: var(--muted); max-width: 620px; margin: 0 auto 36px; }
+  .cta {
+    display: inline-block;
+    background: var(--accent);
+    color: #fff;
+    text-decoration: none;
+    font-family: system-ui, sans-serif;
+    font-size: 18px;
+    padding: 14px 34px;
+    border-radius: 999px;
+    transition: background .2s;
+  }
+  .cta:hover { background: var(--accent-dark); }
+
+  section { padding: 72px 0; }
+  section.soft { background: var(--bg-soft); }
+  h2 { font-size: 30px; margin: 0 0 36px; text-align: center; }
+
+  .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 28px; }
+  .feature { text-align: center; padding: 0 8px; }
+  .feature .icon { font-size: 40px; }
+  .feature h3 { font-size: 19px; margin: 14px 0 8px; }
+  .feature p { color: var(--muted); font-size: 16px; margin: 0; }
+
+  .about { display: grid; grid-template-columns: 1fr 1fr; gap: 44px; align-items: center; }
+  .about img { width: 100%; border-radius: 14px; display: block; }
+  .about p { color: var(--muted); }
+  @media (max-width: 700px) {
+    .about { grid-template-columns: 1fr; }
+    header h1 { font-size: 32px; }
+  }
+
+  .quote {
+    max-width: 640px; margin: 0 auto; text-align: center;
+    font-size: 21px; font-style: italic; color: var(--muted);
+  }
+  .quote footer { font-size: 16px; font-style: normal; margin-top: 16px; color: var(--ink); }
+
+  .site-footer {
+    background: var(--ink); color: #d6d3d1;
+    padding: 44px 0; font-size: 15px;
+    font-family: system-ui, sans-serif;
+  }
+  .site-footer .container { display: flex; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+  .site-footer a { color: #a5f3fc; text-decoration: none; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="container">
+    <h1 editable>Ceramics made by hand, with love</h1>
+    <p class="lead" editable>Seafoam Studio runs hand-building and pottery wheel classes
+      for adults and kids. Your first class is free.</p>
+    <a class="cta" href="#contacts" editable>Book a class</a>
+  </div>
+</header>
+
+<section>
+  <div class="container">
+    <h2 editable>Why people keep coming back</h2>
+    <div class="features">
+      <div class="feature">
+        <div class="icon">🏺</div>
+        <h3 editable>Small groups</h3>
+        <p editable>Up to six people per class, so the instructor has time for everyone.</p>
+      </div>
+      <div class="feature">
+        <div class="icon">🔥</div>
+        <h3 editable>Our own kiln</h3>
+        <p editable>We fire your pieces right here in the studio. Your mug will be ready in just a week.</p>
+      </div>
+      <div class="feature">
+        <div class="icon">🎁</div>
+        <h3 editable>Everything included</h3>
+        <p editable>Clay, glazes, tools and an apron are all included in the price of the class.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="soft">
+  <div class="container about">
+    <img editable alt="Studio photo"
+         src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='640' height='480'%3E%3Crect width='640' height='480' fill='%23a5f3fc'/%3E%3Crect x='0' y='300' width='640' height='180' fill='%230e7490'/%3E%3Ccircle cx='480' cy='120' r='60' fill='%23ecfeff'/%3E%3Ctext x='320' y='250' font-family='sans-serif' font-size='28' fill='%23155e75' text-anchor='middle'%3EStudio photo — click to replace%3C/text%3E%3C/svg%3E">
+    <div>
+      <h2 style="text-align:left" editable>About the studio</h2>
+      <p editable>We opened in 2019 in a tiny basement on the waterfront. Today we have
+        two bright rooms, six pottery wheels and our own kiln. Since then, more than
+        three thousand people have come to us to make their very first mug.</p>
+      <p editable>Classes are taught by ceramic artists with an art school background
+        and ten years of experience. We will show, explain and help out, even if you
+        have never touched clay before.</p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="container">
+    <blockquote class="quote" editable>
+      “I came to unwind after work, and now I have a whole tableware set I made
+      myself. The coziest place in town!”
+      <footer>— Anna, studio student</footer>
+    </blockquote>
+  </div>
+</section>
+
+<footer class="site-footer" id="contacts">
+  <div class="container">
+    <div editable>
+      <strong>Seafoam Studio</strong><br>
+      12 Riverside Embankment<br>
+      Open daily, 10 am to 9 pm
+    </div>
+    <div editable>
+      Phone: <a href="tel:+10000000000">+1 (000) 000-0000</a><br>
+      Email: <a href="mailto:hello@example.com">hello@example.com</a><br>
+      © 2026 Seafoam Studio
+    </div>
+  </div>
+</footer>
+
+</body>
+</html>
